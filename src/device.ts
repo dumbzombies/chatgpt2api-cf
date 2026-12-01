@@ -2,14 +2,30 @@ import { DeviceIdentity, DevicePoolState, Env } from './types';
 import { UpstreamClient, StatusError } from './client';
 
 export const DEVICE_POOL_KEY = 'chatgpt_device_pool';
-export const DEFAULT_POOL_SIZE = 3;
+/**
+ * Default pool capacity. Each device serves at most DEFAULT_MAX_DEVICE_USES
+ * requests, so 50 devices carry ~500 concurrent-ish uses of headroom before
+ * any device has to be retired.
+ */
+export const DEFAULT_POOL_SIZE = 50;
 export const DEFAULT_MAX_DEVICE_USES = 10;
-export const DEFAULT_L1_TTL_MS = 20_000; // 20 seconds
+/**
+ * L1 (in-isolate) cache lifetime for the pool snapshot. Kept short on purpose:
+ * the snapshot is written back whole, so two isolates caching for long
+ * windows both overwrite each other's device bookkeeping (lost updates).
+ */
+export const DEFAULT_L1_TTL_MS = 5_000; // 5 seconds
 
 /** Resolves the per-device request limit from `env.DEVICE_MAX_USES` (default 10). */
 export function resolveMaxDeviceUses(env?: Env): number {
   const configured = env?.DEVICE_MAX_USES ? parseInt(env.DEVICE_MAX_USES, 10) : DEFAULT_MAX_DEVICE_USES;
   return isNaN(configured) || configured < 1 ? DEFAULT_MAX_DEVICE_USES : configured;
+}
+
+/** Resolves the pool capacity from `env.DEVICE_POOL_SIZE` (default 50). */
+export function resolvePoolSize(env?: Env): number {
+  const configured = env?.DEVICE_POOL_SIZE ? parseInt(env.DEVICE_POOL_SIZE, 10) : DEFAULT_POOL_SIZE;
+  return isNaN(configured) || configured < 1 ? DEFAULT_POOL_SIZE : configured;
 }
 
 /**
@@ -69,6 +85,23 @@ export function pickEvictionIndex(
   return oldestIdx;
 }
 
+/**
+ * Per-request device selection hints for `getHealthyDevice`.
+ *
+ * The default policy is LRU (oldest `lastUsedAt` first), which spreads traffic
+ * and is right for first attempts. A RETRY is different: the device that just
+ * failed is usually a well-used one, and the LRU rotation hands out exactly
+ * those. `preferLowUse` therefore picks the uncooled device with the lowest
+ * `useCount` instead — a fresh identity is the cheapest way to give the retry a
+ * genuinely different upstream session without spending another attempt.
+ */
+export interface DeviceSelectionOptions {
+  /** Lowest-`useCount` uncooled device instead of the LRU-oldest one. */
+  preferLowUse?: boolean;
+  /** Device id to skip: the identity that just failed this client request. */
+  excludeId?: string;
+}
+
 export class DeviceManager {
   private cachedPool: DevicePoolState | null = null;
   private cacheExpiresAt: number = 0;
@@ -125,14 +158,27 @@ export class DeviceManager {
     return JSON.parse(JSON.stringify(emptyState));
   }
 
+  /**
+   * Persists the pool. The KV write is best-effort on purpose: a device-pool
+   * persistence hiccup must never fail (or hang) the chat request that
+   * triggered it, so the L1 snapshot is updated first and a KV rejection is
+   * swallowed. The cost of a lost write is bounded — the next isolate to read
+   * KV simply sees a slightly staler pool and re-reconciles it to poolSize.
+   */
   async savePool(env: Env, state: DevicePoolState): Promise<void> {
     state.lastUpdated = Date.now();
     const copy = JSON.parse(JSON.stringify(state));
-    if (env.CHATGPT_KV) {
-      await env.CHATGPT_KV.put(DEVICE_POOL_KEY, JSON.stringify(copy));
-    }
+    // L1 first: the booking (useCount/lastUsedAt/sentinel) is what the live
+    // request depends on, and it must survive a KV failure.
     this.cachedPool = copy;
     this.cacheExpiresAt = Date.now() + this.l1TtlMs;
+    if (env.CHATGPT_KV) {
+      try {
+        await env.CHATGPT_KV.put(DEVICE_POOL_KEY, JSON.stringify(copy));
+      } catch {
+        // Best-effort persistence: keep serving from L1.
+      }
+    }
   }
 
   /**
@@ -168,11 +214,14 @@ export class DeviceManager {
    * Automatically refreshes sentinel token if missing or expiring within 60s.
    * If all devices are cooled down, provisions a fresh identity to recover immediately.
    */
-  async getHealthyDevice(env: Env, client: UpstreamClient): Promise<DeviceIdentity> {
+  async getHealthyDevice(
+    env: Env,
+    client: UpstreamClient,
+    opts?: DeviceSelectionOptions
+  ): Promise<DeviceIdentity> {
     return await this.withLock(async () => {
       const state = await this.getPool(env);
-      const configuredSize = env.DEVICE_POOL_SIZE ? parseInt(env.DEVICE_POOL_SIZE, 10) : DEFAULT_POOL_SIZE;
-      const poolSize = isNaN(configuredSize) || configuredSize < 1 ? DEFAULT_POOL_SIZE : configuredSize;
+      const poolSize = resolvePoolSize(env);
       const maxUses = resolveMaxDeviceUses(env);
 
       // Evict devices that already reached maxUses before selecting a device.
@@ -186,13 +235,19 @@ export class DeviceManager {
       const now = Date.now();
       const nowSec = Math.floor(now / 1000);
 
-      // Finds uncooled devices (cooldownUntil <= Date.now() or not set)
-      const uncooled = state.devices.filter((d) => !d.cooldownUntil || d.cooldownUntil <= now);
+      // Finds uncooled devices (cooldownUntil <= Date.now() or not set). The
+      // excluded id (the device that just failed this request) is dropped: a
+      // retry must not re-enter the same upstream session.
+      const uncooled = state.devices.filter(
+        (d) => (!d.cooldownUntil || d.cooldownUntil <= now) && d.id !== opts?.excludeId
+      );
 
       let device: DeviceIdentity;
 
       if (uncooled.length === 0) {
-        // All devices are cooled down: evict worst candidate and provision replacement
+        // No usable device (all cooled down, or only the excluded one): evict
+        // the worst candidate and provision a replacement so the caller still
+        // gets a genuinely fresh identity.
         device = {
           id: crypto.randomUUID(),
         };
@@ -200,6 +255,14 @@ export class DeviceManager {
         state.devices.splice(victimIdx, 1);
         state.devices.push(device);
         modified = true;
+      } else if (opts?.preferLowUse) {
+        // Retry path: a fresh / low-use identity is what makes attempt 2 a
+        // different upstream session. Tie-break on lastUsedAt so equally fresh
+        // devices still rotate.
+        uncooled.sort(
+          (a, b) => (a.useCount || 0) - (b.useCount || 0) || (a.lastUsedAt || 0) - (b.lastUsedAt || 0)
+        );
+        device = uncooled[0];
       } else {
         // Round-Robin / LRU rotation among healthy devices:
         // Sort by lastUsedAt ascending so traffic is evenly distributed across KV devices
@@ -242,8 +305,7 @@ export class DeviceManager {
     if (!deviceId) return false;
     return await this.withLock(async () => {
       const state = await this.getPool(env);
-      const configuredSize = env.DEVICE_POOL_SIZE ? parseInt(env.DEVICE_POOL_SIZE, 10) : DEFAULT_POOL_SIZE;
-      const poolSize = isNaN(configuredSize) || configuredSize < 1 ? DEFAULT_POOL_SIZE : configuredSize;
+      const poolSize = resolvePoolSize(env);
 
       const idx = state.devices.findIndex((d) => d.id === deviceId);
       if (idx === -1) {
@@ -268,8 +330,7 @@ export class DeviceManager {
   async reportCooldown(env: Env, deviceId: string, error: StatusError): Promise<void> {
     return await this.withLock(async () => {
       const state = await this.getPool(env);
-      const configuredSize = env.DEVICE_POOL_SIZE ? parseInt(env.DEVICE_POOL_SIZE, 10) : DEFAULT_POOL_SIZE;
-      const poolSize = isNaN(configuredSize) || configuredSize < 1 ? DEFAULT_POOL_SIZE : configuredSize;
+      const poolSize = resolvePoolSize(env);
 
       const idx = state.devices.findIndex((d) => d.id === deviceId);
       if (idx !== -1) {

@@ -4,7 +4,9 @@ import {
   DEVICE_POOL_KEY,
   DEFAULT_POOL_SIZE,
   DEFAULT_MAX_DEVICE_USES,
+  DEFAULT_L1_TTL_MS,
   resolveMaxDeviceUses,
+  resolvePoolSize,
 } from './device';
 import { UpstreamClient, StatusError } from './client';
 import type { Env, DevicePoolState } from './types';
@@ -113,6 +115,7 @@ describe('DeviceManager', () => {
 
   describe('Round-Robin rotation and Sentinel Token caching', () => {
     it('rotates across healthy devices using round-robin', async () => {
+      env.DEVICE_POOL_SIZE = '3';
       const dev1 = await manager.getHealthyDevice(env, client);
       const dev2 = await manager.getHealthyDevice(env, client);
       const dev3 = await manager.getHealthyDevice(env, client);
@@ -127,6 +130,7 @@ describe('DeviceManager', () => {
     });
 
     it('reuses cached sentinel tokens when valid', async () => {
+      env.DEVICE_POOL_SIZE = '3';
       await manager.getHealthyDevice(env, client); // dev1
       await manager.getHealthyDevice(env, client); // dev2
       await manager.getHealthyDevice(env, client); // dev3
@@ -164,6 +168,7 @@ describe('DeviceManager', () => {
 
   describe('Cooldown reporting and Eviction (Strict Pool Size Cap)', () => {
     it('evicts rate-limited device on 429 and keeps pool strictly at DEVICE_POOL_SIZE', async () => {
+      env.DEVICE_POOL_SIZE = '3';
       const dev1 = await manager.getHealthyDevice(env, client);
       const poolBefore = await manager.getPool(env);
       expect(poolBefore.devices).toHaveLength(3);
@@ -180,6 +185,7 @@ describe('DeviceManager', () => {
     });
 
     it('evicts 403 device and provisions fresh replacement', async () => {
+      env.DEVICE_POOL_SIZE = '3';
       const dev1 = await manager.getHealthyDevice(env, client);
       const error403 = new StatusError('prepare', 403, 'Forbidden');
       await manager.reportCooldown(env, dev1.id, error403);
@@ -190,6 +196,7 @@ describe('DeviceManager', () => {
     });
 
     it('recovers immediately when all devices are cooled down by evicting and provisioning', async () => {
+      env.DEVICE_POOL_SIZE = '3';
       // Seed pool where all devices are cooled
       const seedState: DevicePoolState = {
         devices: [
@@ -220,6 +227,10 @@ describe('DeviceManager', () => {
       expect(mockKV.getCalls).toBe(initialGetCalls);
     });
 
+    it('defaults the L1 TTL to 5s so cross-isolate lost updates stay bounded', async () => {
+      expect(DEFAULT_L1_TTL_MS).toBe(5_000);
+    });
+
     it('re-reads from KV after cache is cleared', async () => {
       await manager.getHealthyDevice(env, client);
       const initialGetCalls = mockKV.getCalls;
@@ -228,6 +239,71 @@ describe('DeviceManager', () => {
       await manager.getHealthyDevice(env, client);
 
       expect(mockKV.getCalls).toBeGreaterThan(initialGetCalls);
+    });
+  });
+
+  describe('Large pool (default 50) and KV write resilience', () => {
+    it('resolves DEVICE_POOL_SIZE to 50 by default and ignores invalid values', () => {
+      expect(DEFAULT_POOL_SIZE).toBe(50);
+      expect(resolvePoolSize(env)).toBe(50);
+      expect(resolvePoolSize({ ...env, DEVICE_POOL_SIZE: '80' })).toBe(80);
+      expect(resolvePoolSize({ ...env, DEVICE_POOL_SIZE: '0' })).toBe(50);
+      expect(resolvePoolSize({ ...env, DEVICE_POOL_SIZE: '-4' })).toBe(50);
+      expect(resolvePoolSize({ ...env, DEVICE_POOL_SIZE: 'abc' })).toBe(50);
+    });
+
+    it('fills the default pool to 50 devices on the first checkout', async () => {
+      const dev = await manager.getHealthyDevice(env, client);
+      const pool = await manager.getPool(env);
+      expect(pool.devices).toHaveLength(50);
+      expect(new Set(pool.devices.map((d) => d.id)).size).toBe(50);
+      expect(pool.devices.map((d) => d.id)).toContain(dev.id);
+    });
+
+    it('keeps the serialized pool payload orders of magnitude below the KV value limit', async () => {
+      await manager.getHealthyDevice(env, client);
+      const raw = mockKV.store.get(DEVICE_POOL_KEY)!;
+      // 25 MiB is the Cloudflare KV value ceiling; 50 devices with sentinels is ~10 KiB.
+      expect(raw.length).toBeLessThan(64 * 1024);
+    });
+
+    it('tops the pool back up to 50 after a 429 eviction', async () => {
+      const dev = await manager.getHealthyDevice(env, client);
+      await manager.reportCooldown(env, dev.id, new StatusError('conversation', 429, 'limit'));
+      const pool = await manager.getPool(env);
+      expect(pool.devices).toHaveLength(50);
+      expect(pool.devices.map((d) => d.id)).not.toContain(dev.id);
+    });
+
+    it('survives a KV put rejection without throwing into getHealthyDevice', async () => {
+      mockKV.put = async () => {
+        throw new Error('KV write failed');
+      };
+
+      const dev = await manager.getHealthyDevice(env, client);
+      expect(dev.id).toBeDefined();
+      expect(dev.sentinelToken).toBe(`sentinel-for-${dev.id}`);
+      // The L1 snapshot still reflects the booking that just happened.
+      const pool = await manager.getPool(env);
+      expect(pool.devices).toHaveLength(50);
+      const booked = pool.devices.find((d) => d.id === dev.id)!;
+      expect(booked.useCount).toBe(1);
+    });
+
+    it('survives a KV put rejection in retireDevice and reportCooldown', async () => {
+      const dev = await manager.getHealthyDevice(env, client);
+      mockKV.put = async () => {
+        throw new Error('KV write failed');
+      };
+
+      await expect(manager.retireDevice(env, dev.id)).resolves.toBe(true);
+      await expect(
+        manager.reportCooldown(env, dev.id, new StatusError('conversation', 429, 'limit'))
+      ).resolves.toBeUndefined();
+
+      const pool = await manager.getPool(env);
+      expect(pool.devices).toHaveLength(50);
+      expect(pool.devices.map((d) => d.id)).not.toContain(dev.id);
     });
   });
 
@@ -330,5 +406,102 @@ describe('DeviceManager', () => {
       expect(pool.devices).toHaveLength(2);
       expect(pool.devices.map((d) => d.id)).toContain(d2.id);
     });
+  });
+});
+
+// Gate-(a) root cause: the LRU rotation hands out the OLDEST (highest useCount)
+// device, which for a retry means landing on another well-used identity and
+// reproducing the same failure. A retry needs a genuinely different upstream
+// session — without spending an extra attempt (MAX_UPSTREAM_ATTEMPTS stays 2).
+describe('DeviceManager retry selection (preferLowUse / excludeId)', () => {
+  let mockKV: MockKVNamespace;
+  let env: Env;
+  let client: MockUpstreamClient;
+  let manager: DeviceManager;
+
+  beforeEach(() => {
+    mockKV = new MockKVNamespace();
+    env = { CHATGPT_KV: mockKV as any, DEVICE_POOL_SIZE: '4' };
+    client = new MockUpstreamClient();
+    manager = new DeviceManager(20_000);
+  });
+
+  // Pin DEVICE_POOL_SIZE to the seed: the pool is reconciled (topped up with
+  // fresh UUIDs) before selection, and a topped-up device would win the
+  // low-use sort and hide the policy under test.
+  const seed = async (devices: DevicePoolState['devices']) => {
+    env = { ...env, DEVICE_POOL_SIZE: String(devices.length) };
+    manager.clearCache();
+    await mockKV.put(DEVICE_POOL_KEY, { devices, lastUpdated: Date.now() } as DevicePoolState);
+  };
+
+  it('picks the lowest useCount device when preferLowUse is set', async () => {
+    const now = Date.now();
+    await seed([
+      { id: 'mid-life', useCount: 7, lastUsedAt: now - 3000 },
+      { id: 'well-used', useCount: 9, lastUsedAt: now - 2000 },
+      { id: 'fresh', useCount: 0, lastUsedAt: now - 1000 },
+    ]);
+    const dev = await manager.getHealthyDevice(env, client, { preferLowUse: true });
+    expect(dev.id).toBe('fresh');
+  });
+
+  it('keeps LRU (oldest first) behaviour for the default policy', async () => {
+    const now = Date.now();
+    await seed([
+      { id: 'mid-life', useCount: 7, lastUsedAt: now - 3000 },
+      { id: 'fresh', useCount: 0, lastUsedAt: now - 1000 },
+    ]);
+    // The default rotation deliberately spreads traffic over the oldest device.
+    const dev = await manager.getHealthyDevice(env, client);
+    expect(dev.id).toBe('mid-life');
+  });
+
+  it('never returns the excluded device, even when it is the lowest-use one', async () => {
+    const now = Date.now();
+    await seed([
+      { id: 'just-failed', useCount: 0, lastUsedAt: now - 5000 },
+      { id: 'next-best', useCount: 3, lastUsedAt: now - 1000 },
+    ]);
+    const dev = await manager.getHealthyDevice(env, client, {
+      preferLowUse: true,
+      excludeId: 'just-failed',
+    });
+    expect(dev.id).toBe('next-best');
+  });
+
+  it('provisions a fresh identity when the excluded device is the only candidate', async () => {
+    await seed([{ id: 'only-device', useCount: 1, lastUsedAt: Date.now() - 1000 }]);
+    const dev = await manager.getHealthyDevice(env, client, {
+      preferLowUse: true,
+      excludeId: 'only-device',
+    });
+    expect(dev.id).not.toBe('only-device');
+    expect(dev.id).toBeDefined();
+    // The excluded identity is evicted and replaced, so the pool stays bounded
+    // to DEVICE_POOL_SIZE without ever handing back the failed device.
+    const pool = await manager.getPool(env);
+    expect(pool.devices).toHaveLength(1);
+    expect(pool.devices.map((d) => d.id)).not.toContain('only-device');
+  });
+
+  it('skips a cooled-down low-use device', async () => {
+    const now = Date.now();
+    await seed([
+      { id: 'fresh-but-cooled', useCount: 0, lastUsedAt: now - 3000, cooldownUntil: now + 60_000 },
+      { id: 'usable', useCount: 4, lastUsedAt: now - 1000 },
+    ]);
+    const dev = await manager.getHealthyDevice(env, client, { preferLowUse: true });
+    expect(dev.id).toBe('usable');
+  });
+
+  it('breaks a useCount tie on lastUsedAt so equally fresh devices still rotate', async () => {
+    const now = Date.now();
+    await seed([
+      { id: 'fresh-b', useCount: 0, lastUsedAt: now - 1000 },
+      { id: 'fresh-a', useCount: 0, lastUsedAt: now - 2000 },
+    ]);
+    const dev = await manager.getHealthyDevice(env, client, { preferLowUse: true });
+    expect(dev.id).toBe('fresh-a');
   });
 });

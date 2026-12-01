@@ -16,7 +16,17 @@ import {
 } from './citations';
 import { ToolCallStreamState, type StreamEmit } from './toolcall_stream';
 import { buildToolCallsChatMessage } from './toolcall_wire';
-import { isTruncatedToolCallPrefix, toolChoiceName } from './toolcall';
+import {
+  isTruncatedToolCallPrefix,
+  mustAnswerFromToolResult,
+  newReconSignals,
+  selectSingleToolCall,
+  toOpenAIToolCalls,
+  toolCallFromUpstreamFrame,
+  toolChoiceName,
+  type ParsedToolCall,
+  type ReconSignals,
+} from './toolcall';
 import { SamplingLimiter, resolveSampling, stopPrefixSuffix } from './sampling';
 import {
   buildOpenAIChunk,
@@ -32,12 +42,51 @@ import {
 /**
  * Upstream signals collected during a turn for observability and pool health.
  */
+/**
+ * Fix C0 — wire-evidence flag. The report proves the intent is reported
+ * upstream but not WHICH wire path carries it, so the plan requires logging the
+ * first live assistant frame per request before trusting a mapping row. Flip
+ * this to true (or read it from an env-backed const) while validating against a
+ * live deploy; it is off in production because it would log every turn's
+ * payload.
+ */
+export const RECON_DEBUG = false;
+
+/** First-live-frame evidence record: only the fields the mapping table reads. */
+function reconDebugSnapshot(message: unknown): Record<string, unknown> {
+  const msg = (message ?? {}) as {
+    recipient?: unknown;
+    author?: { role?: unknown };
+    content?: { parts?: unknown; tool_calls?: unknown };
+    metadata?: { tool_calls?: unknown };
+  };
+  const parts = msg.content?.parts;
+  const first = Array.isArray(parts) ? parts[0] : undefined;
+  return {
+    recipient: typeof msg.recipient === 'string' ? msg.recipient : null,
+    authorRole: typeof msg.author?.role === 'string' ? msg.author.role : null,
+    firstPartType: first === undefined ? 'none' : typeof first,
+    hasMetadataToolCalls: Array.isArray(msg.metadata?.tool_calls),
+    hasContentToolCalls: Array.isArray(msg.content?.tool_calls),
+    textHead: (typeof first === 'string' ? first : JSON.stringify(first ?? '')).slice(0, 200),
+  };
+}
+
 export interface UpstreamTurnSignals {
   usedWebSearch: boolean;
   upstreamModel: string;
   sourcesCount: number;
   modelLimitReached: boolean;
   modelDegraded: boolean;
+  /**
+   * The caller's `tool_choice` verbatim, whether the reply honoured it, the
+   * frame-level reconstruction record, and how many upstream attempts this
+   * client request consumed. Additive: consumers read these by name.
+   */
+  toolChoice?: ChatCompletionRequest['tool_choice'] | null;
+  toolChoiceHonoured?: boolean;
+  recon?: ReconSignals;
+  upstreamAttempts?: number;
 }
 
 /**
@@ -154,6 +203,17 @@ export class StreamProcessor {
   /** True once the post-turn `conversation_detail_metadata` frame was parsed. */
   public sawTurnMetadata = false;
 
+  /**
+   * Names the caller declared in `tools`, so an upstream frame addressing a
+   * tool by `recipient` (or carrying a function block) can be mapped back to a
+   * callable name. Empty when the request carries no tools.
+   */
+  readonly declaredToolNames: Set<string>;
+  /** Frame-level reconstruction record, reported in `: meta` and headers. */
+  readonly recon: ReconSignals = newReconSignals();
+  /** True once the C0 evidence line for this turn's first live frame was logged. */
+  private loggedFirstFrame = false;
+
   constructor(
     model: string,
     originalReq?: ChatCompletionRequest,
@@ -166,10 +226,24 @@ export class StreamProcessor {
     this.created = created || Math.floor(Date.now() / 1000);
     this.sampling = new SamplingLimiter(resolveSampling(originalReq));
     const anyReq = originalReq as any;
+    const declared = new Set<string>();
+    if (anyReq && Array.isArray(anyReq.tools)) {
+      for (const t of anyReq.tools) {
+        const name =
+          typeof t?.function?.name === 'string'
+            ? t.function.name
+            : typeof t?.name === 'string'
+              ? t.name
+              : '';
+        if (name !== '') declared.add(name);
+      }
+    }
+    this.declaredToolNames = declared;
     if (anyReq && Array.isArray(anyReq.tools) && anyReq.tools.length > 0 && anyReq.tool_choice !== 'none') {
       this.toolCallState = new ToolCallStreamState({
         singleCall: originalReq?.parallel_tool_calls === false,
         preferredName: toolChoiceName(originalReq?.tool_choice),
+        isContinuationTurn: originalReq ? mustAnswerFromToolResult(originalReq) : false,
       });
     }
   }
@@ -299,6 +373,25 @@ export class StreamProcessor {
     // buffer (JSON could still be a tool call), flush (plain text — emit the
     // pending delta), or emit tool_calls deltas instead of content.
     if (this.toolCallState) {
+      // Every mode runs this: a frame that addresses a declared tool (by
+      // recipient, function block, or native array) yields tool_calls even
+      // when the reply text is prose, and prose-then-payload replies resolve
+      // through the detector's re-arm path.
+      if (RECON_DEBUG && !this.loggedFirstFrame) {
+        this.loggedFirstFrame = true;
+        console.log('[recon] first live assistant frame', JSON.stringify(reconDebugSnapshot(ev.message)));
+      }
+      const frameCalls = toolCallFromUpstreamFrame(
+        ev.message,
+        this.declaredToolNames,
+        this.recon,
+        { salvageTruncated: false, text: fullClean }
+      );
+      if (frameCalls && frameCalls.length > 0) {
+        const adopted = this.toolCallState.adopt(frameCalls, fullClean.length);
+        this.prevText = fullClean;
+        return this.chunksFromEmits(adopted);
+      }
       const out = this.chunksFromEmits(this.toolCallState.feed(fullClean));
       // A fired limit ends the reply while the detector may still be holding
       // text that could have become a tool-call payload: upstream sends no
@@ -350,7 +443,23 @@ export class StreamProcessor {
       sourcesCount: this.sources.size,
       modelLimitReached: this.modelLimitReached,
       modelDegraded: isModelDegraded(this.model, this.upstreamModel, this.modelLimitReached),
+      toolChoice: this.originalReq?.tool_choice ?? null,
+      toolChoiceHonoured: this.toolChoiceHonoured(),
+      recon: { ...this.recon },
     };
+  }
+
+  /**
+   * True when the request demanded a tool call and this turn produced one.
+   * A turn with no demand is trivially honoured. `false` is what a mandatory
+   * request must never report with a 200.
+   */
+  toolChoiceHonoured(): boolean {
+    const demanded =
+      this.originalReq?.tool_choice === 'required' ||
+      toolChoiceName(this.originalReq?.tool_choice) !== null;
+    if (!demanded) return true;
+    return this.toolCallState?.emittedToolCalls === true;
   }
 
   /**
@@ -684,6 +793,21 @@ export async function aggregateNonStreamWithSignals(
   liveSignals?: UpstreamTurnSignals
 ): Promise<{ result: ChatCompletionResponse } & UpstreamTurnSignals> {
   const sources = new Map<string, SearchSource>();
+  // Same frame-level mapping the streaming choke point runs: a live frame that
+  // addresses a declared tool is a call even when its text is prose.
+  const recon = newReconSignals();
+  const declared = new Set<string>();
+  for (const t of originalReq?.tools ?? []) {
+    const name =
+      typeof t?.function?.name === 'string'
+        ? t.function.name
+        : typeof (t as { name?: unknown })?.name === 'string'
+          ? String((t as { name?: unknown }).name)
+          : '';
+    if (name !== '') declared.add(name);
+  }
+  /** First live assistant frame this turn, mapped after the limiter runs. */
+  let liveFrame: unknown = null;
   let usedWebSearch = false;
   let upstreamModel = '';
   let modelLimitReached = false;
@@ -731,6 +855,10 @@ export async function aggregateNonStreamWithSignals(
           if (!parsed.message || parsed.message.author?.role !== 'assistant') {
             return;
           }
+          // Kept for the frame-level map below: the reply text has not been
+          // cleaned/limited yet at this point, so mapping here would bypass
+          // the caller's own stop/token cut.
+          if (declared.size > 0 && liveFrame === null) liveFrame = parsed.message;
           // Multi-frame history replay: skip re-emitted assistant frames —
           // they are conversation history, not this turn's reply (mirrors the
           // StreamProcessor gate).
@@ -812,10 +940,33 @@ export async function aggregateNonStreamWithSignals(
   // the fired limit stays the reported reason (OpenAI reports "length" when
   // max_tokens cuts a call, "stop" when a stop sequence does).
   const limitReason = limiter.limitFinish();
-  const toolMsg = buildToolCallsChatMessage(finalText, {
+  const singleCallOpts = {
     singleCall: originalReq?.parallel_tool_calls === false,
     preferredName: toolChoiceName(originalReq?.tool_choice),
-  });
+  };
+  // Frame-level mapping (recipient / function block / native array), with the
+  // cleaned, limited reply text so the cut stays authoritative. Turn end, so a
+  // carrier the cut left unfinished is salvaged rather than dropped.
+  const frameCalls =
+    liveFrame === null
+      ? null
+      : toolCallFromUpstreamFrame(liveFrame, declared, recon, {
+          salvageTruncated: true,
+          text: finalText,
+        });
+  const mappedCalls = frameCalls as ParsedToolCall[] | null;
+  const toolMsg =
+    mappedCalls && mappedCalls.length > 0
+      ? {
+          role: 'assistant' as const,
+          content: null,
+          tool_calls: toOpenAIToolCalls(
+            singleCallOpts.singleCall
+              ? selectSingleToolCall(mappedCalls, singleCallOpts.preferredName)
+              : mappedCalls
+          ),
+        }
+      : buildToolCallsChatMessage(finalText, singleCallOpts);
   if (toolMsg) {
     const result = {
       id: genID('chatcmpl-'),
@@ -835,7 +986,7 @@ export async function aggregateNonStreamWithSignals(
         total_tokens: promptTokens + completionTokens,
       },
     } as any;
-    return { result, usedWebSearch, upstreamModel, sourcesCount, modelLimitReached, modelDegraded };
+    return withRecon({ result, usedWebSearch, upstreamModel, sourcesCount, modelLimitReached, modelDegraded }, recon, originalReq);
   }
 
   // A cut left nothing but the tail of our own protocol carrier (no call name
@@ -854,5 +1005,31 @@ export async function aggregateNonStreamWithSignals(
     answerTokens,
     limitReason ?? 'stop'
   );
-  return { result, usedWebSearch, upstreamModel, sourcesCount, modelLimitReached, modelDegraded };
+  return withRecon({ result, usedWebSearch, upstreamModel, sourcesCount, modelLimitReached, modelDegraded }, recon, originalReq);
+}
+
+/**
+ * Attach the request-level reconstruction fields every caller now reports
+ * (D). `toolChoiceHonoured` is false only for a mandatory choice the turn did
+ * not satisfy.
+ */
+function withRecon(
+  base: { result: ChatCompletionResponse } & UpstreamTurnSignals,
+  recon: ReconSignals,
+  req: ChatCompletionRequest
+): { result: ChatCompletionResponse } & UpstreamTurnSignals {
+  const calls = base.result.choices?.[0]?.message?.tool_calls ?? [];
+  const demanded = req?.tool_choice === 'required' || toolChoiceName(req?.tool_choice) !== null;
+  const named = toolChoiceName(req?.tool_choice);
+  const honoured = !demanded
+    ? true
+    : named !== null
+      ? calls.some((c) => c.function?.name === named)
+      : calls.length > 0;
+  return {
+    ...base,
+    toolChoice: req?.tool_choice ?? null,
+    toolChoiceHonoured: honoured,
+    recon: { ...recon },
+  };
 }

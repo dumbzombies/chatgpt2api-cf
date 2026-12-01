@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildToolProtocolSystemMessage,
+  mustAnswerFromToolResult,
+  selectPromptForTurn,
   tryParseToolCall,
   tryParseTruncatedToolCall,
   isTruncatedToolCallPrefix,
@@ -10,6 +12,10 @@ import {
   stripGenuiMarkers,
   selectSingleToolCall,
   toolChoiceName,
+  toolCallFromUpstreamFrame,
+  newReconSignals,
+  scanInlineToolCall,
+  scrubThinkBlocks,
   TOOL_CALL_REPLY_FORMAT,
   type ToolDefinition,
   type ParsedToolCall,
@@ -60,23 +66,21 @@ describe('buildToolProtocolSystemMessage', () => {
   });
 
   it('appends the mandatory clause for tool_choice "required"', () => {
-    const plain = buildToolProtocolSystemMessage([weatherTool]);
     const msg = buildToolProtocolSystemMessage([weatherTool], 'required');
-    expect(msg).toBe(
-      `${plain}\n\nMANDATORY TOOL USE (this request):\n` +
-        'You MUST reply with a tool call. A plain-text answer is INVALID and will be rejected.'
+    expect(msg).toContain('MANDATORY TOOL USE (this request):');
+    expect(msg).toContain(
+      'You MUST reply with a tool call. A plain-text answer is INVALID and will be rejected.'
     );
   });
 
   it('appends the named-tool clause for a named tool_choice', () => {
-    const plain = buildToolProtocolSystemMessage([weatherTool]);
     const msg = buildToolProtocolSystemMessage([weatherTool], {
       type: 'function',
       function: { name: 'get_weather' },
     });
-    expect(msg).toBe(
-      `${plain}\n\nMANDATORY TOOL USE (this request):\n` +
-        'You MUST call the tool "get_weather". No other tool and no plain-text answer is acceptable.'
+    expect(msg).toContain('MANDATORY TOOL USE (this request):');
+    expect(msg).toContain(
+      'You MUST call the tool "get_weather". No other tool and no plain-text answer is acceptable.'
     );
   });
 
@@ -177,6 +181,47 @@ describe('tryParseToolCall', () => {
   });
 });
 
+// Lever 2 (arXiv 2407.04997) — the simpler `{"tool":…,"parameters":{…}}`
+// dictation envelope maps too; the primary carrier format does not change.
+describe('tryParseToolCall simple dictation envelope', () => {
+  it('parses the simple envelope and stringifies arguments', () => {
+    expect(tryParseToolCall('{"tool":"get_weather","parameters":{"city":"Paris"}}')).toEqual([
+      { name: 'get_weather', arguments: '{"city":"Paris"}' },
+    ]);
+  });
+
+  it('parses the simple envelope inside a fenced block and with whitespace', () => {
+    expect(tryParseToolCall('```\n{"tool":"f","parameters":{"x":1}}\n```')).toEqual([
+      { name: 'f', arguments: '{"x":1}' },
+    ]);
+    expect(tryParseToolCall('  {"tool":"f","parameters":{}}  ')).toEqual([
+      { name: 'f', arguments: '{}' },
+    ]);
+  });
+
+  it('normalizes simple-envelope arguments like the carrier does', () => {
+    // Primitive parameters wrap as {value}, like the tool_calls path.
+    expect(tryParseToolCall('{"tool":"f","parameters":3}')).toEqual([
+      { name: 'f', arguments: '{"value":3}' },
+    ]);
+    // A JSON-embedded string parameters value is unwrapped.
+    expect(tryParseToolCall('{"tool":"f","parameters":"{\\"a\\":1}"}')).toEqual([
+      { name: 'f', arguments: '{"a":1}' },
+    ]);
+    // An unparsable string keeps the original bytes (never invents {}).
+    expect(tryParseToolCall('{"tool":"f","parameters":"raw text"}')).toEqual([
+      { name: 'f', arguments: 'raw text' },
+    ]);
+  });
+
+  it('still rejects prose and non-envelope JSON alongside the simple shape', () => {
+    expect(tryParseToolCall('The answer is 42.')).toBeNull();
+    expect(tryParseToolCall('{"answer": 42}')).toBeNull();
+    // No "tool" key: dictation absent, so nothing maps either way.
+    expect(tryParseToolCall('{"parameters":{"city":"Paris"}}')).toBeNull();
+  });
+});
+
 // Guards [audit:truncated-tool-json-leak]: the tool-call protocol JSON is a
 // transport carrier, not an answer. When a limit (max_tokens / stop) cuts the
 // reply mid-payload, the gateway must still recover the calls the model
@@ -222,6 +267,46 @@ describe('tryParseTruncatedToolCall', () => {
     // set of calls with different ids for one model reply. null = "not mine".
     expect(tryParseTruncatedToolCall('{"tool_calls":[{"name":"f","arguments":{"a":1}}]}')).toBeNull();
   });
+
+  // The simple envelope gets the same salvage treatment: a cut inside the
+  // carrier is a transport artifact, never an answer.
+  it('recovers a simple-envelope call cut mid-parameters', () => {
+    expect(tryParseTruncatedToolCall('{"tool":"search_docs","parameters":{"query":"streamin')).toEqual([
+      { name: 'search_docs', arguments: '{"query":"streamin' },
+    ]);
+  });
+
+  it('recovers a simple-envelope call cut before any parameter bytes', () => {
+    expect(tryParseTruncatedToolCall('{"tool":"sea')).toEqual([{ name: 'sea', arguments: '{}' }]);
+    expect(tryParseTruncatedToolCall('{"tool":"f","parameters":')).toEqual([
+      { name: 'f', arguments: '{}' },
+    ]);
+  });
+
+  it('recovers a simple-envelope argument object the cut left open', () => {
+    // Mirrors the carrier path: a trailing structural byte the cut left
+    // dangling is dropped, what parses round-trips, the rest keeps raw bytes.
+    expect(tryParseTruncatedToolCall('{"tool":"f","parameters":{"a":{"b":1}')).toEqual([
+      { name: 'f', arguments: '{"a":{"b":1' },
+    ]);
+    expect(tryParseTruncatedToolCall('{"tool":"f","parameters":{"a":1')).toEqual([
+      { name: 'f', arguments: '{"a":1' },
+    ]);
+  });
+
+  it('rejects a cut inside a complete simple envelope', () => {
+    // Complete JSON stays with the normal path — a genuine `{"tool":…}`
+    // mention must not be salvaged twice.
+    expect(tryParseTruncatedToolCall('{"tool":"f","parameters":{"a":1}}')).toBeNull();
+  });
+
+  it.each([
+    ['simple header with no name', '{"tool":'],
+    ['simple opener cut before the colon', '{"tool"'],
+    ['simple header without any quote to read', '{"tool":   '],
+  ])('returns nothing for simple %s', (_label, text) => {
+    expect(tryParseTruncatedToolCall(text) ?? []).toEqual([]);
+  });
 });
 
 describe('isTruncatedToolCallPrefix', () => {
@@ -230,9 +315,18 @@ describe('isTruncatedToolCallPrefix', () => {
     expect(isTruncatedToolCallPrefix('  {"tool_calls" : [ {"name":"se')).toBe(true);
   });
 
+  it('recognizes an interrupted simple-envelope payload too', () => {
+    expect(isTruncatedToolCallPrefix('{"tool":')).toBe(true);
+    expect(isTruncatedToolCallPrefix('  {"tool" : {"search')).toBe(true);
+    expect(isTruncatedToolCallPrefix('{"tool":"sea')).toBe(true);
+    expect(isTruncatedToolCallPrefix('{"tool":  ')).toBe(true);
+  });
+
   it.each([
     ['plain prose', 'Here is the answer.'],
     ['plain JSON answer', '{"answer": 42}'],
+    ['plain JSON answer over a line break', '{\n"answer": 42\n}'],
+    ['another tool JSON mention inside a JSON answer', '{"response": {"tool": null, "ok": true}}'],
     ['fenced tool call', '```json\n{"tool_calls":[{"name":"f"}]}\n```'],
     ['empty string', ''],
   ])('rejects %s', (_label, text) => {
@@ -487,5 +581,355 @@ describe('buildToolProtocolSystemMessage single-call directive', () => {
     const msg = buildToolProtocolSystemMessage([weatherTool], 'required', { singleCall: true });
     expect(msg).toContain('You MUST reply with a tool call.');
     expect(msg).toContain('exactly ONE tool call');
+  });
+});
+
+// Fix C1 — the mapping table only recognises a call when a name AND an
+// argument payload actually survive; prose is never a call, and an unknown name
+// is recorded as unmapped rather than invented.
+describe('toolCallFromUpstreamFrame (C1 mapping table)', () => {
+  const declared = new Set(['get_weather', 'write_file']);
+
+  it('maps a frame addressing a declared tool by recipient', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      { author: { role: 'assistant' }, recipient: 'get_weather', content: { content_type: 'text', parts: [{ city: 'Tokyo' }] } },
+      declared,
+      recon
+    );
+    expect(calls).toEqual([{ name: 'get_weather', arguments: '{"city":"Tokyo"}' }]);
+    expect(recon.sawRecipient).toBe(true);
+    expect(recon.mappedToToolCalls).toBe(true);
+    expect(recon.decisionReason).toBe('mapped:recipient');
+  });
+
+  it('maps a recipient frame carrying its arguments as a JSON string', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      { recipient: 'write_file', content: { content_type: 'text', parts: ['{"path":"a.txt","content":"hi"}'] } },
+      declared,
+      recon
+    );
+    // Key order follows the frame's own payload; nothing is reordered.
+    expect(calls).toEqual([{ name: 'write_file', arguments: '{"path":"a.txt","content":"hi"}' }]);
+  });
+
+  it('never maps a recipient the caller did not declare', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      { recipient: 'delete_everything', content: { content_type: 'text', parts: [{ x: 1 }] } },
+      declared,
+      recon
+    );
+    expect(calls).toBeNull();
+    expect(recon.sawRecipient).toBe(true);
+    expect(recon.mappedToToolCalls).toBe(false);
+    expect(recon.decisionReason).toBe('unmapped:unknown_recipient');
+  });
+
+  it('maps a {name, parameters} content block', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      { content: { content_type: 'text', parts: [{ name: 'get_weather', parameters: { city: 'Oslo' } }] } },
+      declared,
+      recon
+    );
+    expect(calls).toEqual([{ name: 'get_weather', arguments: '{"city":"Oslo"}' }]);
+    expect(recon.sawFunctionBlock).toBe(true);
+    expect(recon.decisionReason).toBe('mapped:function_block');
+  });
+
+  it('maps a native tool_calls array, dropping names the caller never declared', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      {
+        metadata: {
+          tool_calls: [
+            { name: 'get_weather', arguments: { city: 'Rome' } },
+            { name: 'not_declared', arguments: {} },
+          ],
+        },
+      },
+      declared,
+      recon
+    );
+    expect(calls).toEqual([{ name: 'get_weather', arguments: '{"city":"Rome"}' }]);
+  });
+
+  it('maps the carrier JSON at ANY offset (prose first, payload later)', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      {
+        content: {
+          content_type: 'text',
+          parts: ['I attempted to invoke the writing tool. {"tool_calls":[{"name":"write_file","arguments":{"path":"hello.txt","content":"hi"}}]}'],
+        },
+      },
+      declared,
+      recon
+    );
+    expect(calls?.[0].name).toBe('write_file');
+    expect(recon.decisionReason).toBe('mapped:inline_json');
+    expect(recon.mappedToToolCalls).toBe(true);
+  });
+
+  it('returns null for prose and reports flush:prose', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      { content: { content_type: 'text', parts: ['Beijing is sunny, about 22 degrees.'] } },
+      declared,
+      recon
+    );
+    expect(calls).toBeNull();
+    expect(recon.mappedToToolCalls).toBe(false);
+    expect(recon.decisionReason).toBe('flush:prose');
+  });
+
+  it('returns null for an unparseable argument payload instead of inventing {}', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      { recipient: 'get_weather', content: { content_type: 'text', parts: ['{not json'] } },
+      declared,
+      recon
+    );
+    expect(calls).toBeNull();
+    expect(recon.decisionReason).toBe('unmapped:unparseable');
+  });
+});
+
+// Lever 1 (arXiv 2407.04997) — a fake-tool worked example anchors the exact
+// one-line JSON the model must emit; the fake names must never collide with a
+// real declared tool.
+describe('buildToolProtocolSystemMessage worked example', () => {
+  it('shows the fake-tool example in every wording variant', () => {
+    const plain = buildToolProtocolSystemMessage([weatherTool]);
+    const required = buildToolProtocolSystemMessage([weatherTool], 'required');
+    const named = buildToolProtocolSystemMessage([weatherTool], {
+      type: 'function',
+      function: { name: 'get_weather' },
+    });
+    for (const msg of [plain, required, named]) {
+      expect(msg).toContain('{"tool_calls":[{"name":"get_weather","arguments":{"city":"Oslo","units":"celsius"}}]}');
+      expect(msg).toContain('NOT actually available');
+    }
+  });
+
+  it('keeps the example tools out of the real tool list section', () => {
+    const msg = buildToolProtocolSystemMessage([weatherTool]);
+    // The example tools appear only inside the WORKED EXAMPLE block, not in the
+    // tool-list section that lists real available tools.
+    const toolsSection = msg.split('WORKED EXAMPLE')[0];
+    expect(toolsSection).not.toContain('set_reminder');
+    expect(toolsSection).not.toContain('- get_weather({"city": string');
+  });
+});
+
+// Lever 3 — under a mandatory tool_choice the plain-text escape hatch is
+// replaced (it contradicts the MANDATORY block and matches the measured
+// prose-refusal failure); under auto it stays so decline semantics survive.
+describe('buildToolProtocolSystemMessage escape hatch (mandatory choice)', () => {
+  it('replaces the escape sentence under tool_choice "required"', () => {
+    const msg = buildToolProtocolSystemMessage([weatherTool], 'required');
+    expect(msg).toContain('A plain-text answer is never acceptable this turn.');
+    expect(msg).not.toContain('If — and only if');
+    expect(msg).toContain('MANDATORY TOOL USE (this request)');
+  });
+
+  it('replaces the escape sentence under a named tool_choice', () => {
+    const msg = buildToolProtocolSystemMessage([weatherTool], {
+      type: 'function',
+      function: { name: 'get_weather' },
+    });
+    expect(msg).toContain('A plain-text answer is never acceptable this turn.');
+    expect(msg).not.toContain('If — and only if');
+  });
+
+  it('keeps the escape sentence under auto and undefined', () => {
+    for (const msg of [
+      buildToolProtocolSystemMessage([weatherTool]),
+      buildToolProtocolSystemMessage([weatherTool], 'auto'),
+    ]) {
+      expect(msg).toContain('If — and only if');
+      expect(msg).not.toContain('A plain-text answer is never acceptable this turn.');
+    }
+  });
+});
+
+
+// Fix A4 — the second attempt re-asserts the mandate in the protocol frame.
+describe('buildToolProtocolSystemMessage re-assertion (A4)', () => {
+  it('appends the enforced-call block only when reassert is set', () => {
+    const plain = buildToolProtocolSystemMessage([weatherTool], 'required');
+    expect(plain).not.toContain('MANDATORY FUNCTION CALL (ENFORCED)');
+    const enforced = buildToolProtocolSystemMessage([weatherTool], 'required', { reassert: true });
+    expect(enforced).toContain('MANDATORY FUNCTION CALL (ENFORCED)');
+    expect(enforced).toContain('A prose reply is discarded and the request fails with an error.');
+    expect(enforced).toContain(TOOL_CALL_REPLY_FORMAT);
+  });
+
+  it('names the demanded tool in the enforced block', () => {
+    const msg = buildToolProtocolSystemMessage(
+      [weatherTool],
+      { type: 'function', function: { name: 'get_weather' } },
+      { reassert: true }
+    );
+    expect(msg).toContain('{"tool_calls":[{"name":"get_weather","arguments":{}}]}');
+  });
+});
+
+// Lever 5 (comfyui_LLM_party think-strip) — reasoning blocks are stripped from
+// a call-detection COPY only: a payload wrapped in reasoning tags still maps,
+// the mapping channel stays 'mapped:inline_json', and nothing that ships is
+// ever the scrubbed text. (The tags are spelled with escapes here so this
+// file never carries a literal reasoning tag pair.)
+const THINK = '\x3Cthink>';
+const THINK_CLOSE = '\x3C/think>';
+const THINKING = '\x3Cthinking>';
+const THINKING_CLOSE = '\x3C/thinking>';
+
+describe('scrubThinkBlocks', () => {
+  it('removes the tag pairs but keeps the wrapped text', () => {
+    expect(scrubThinkBlocks(`lead${THINK}reasoning${THINK_CLOSE}tail`)).toBe('leadreasoningtail');
+    expect(scrubThinkBlocks(`${THINK}reasoning only${THINK_CLOSE}`)).toBe('reasoning only');
+    expect(scrubThinkBlocks(`lead${THINKING}more${THINKING_CLOSE}tail`)).toBe('leadmoretail');
+    expect(scrubThinkBlocks('no tags here')).toBe('no tags here');
+  });
+
+  it('drops an unclosed reasoning tag and stray tags', () => {
+    expect(scrubThinkBlocks(`lead${THINK}open reasoning without a closer`)).toBe(
+      'leadopen reasoning without a closer'
+    );
+    expect(scrubThinkBlocks('a\x3Cthink>b\x3C/think>c')).toBe('abc');
+  });
+});
+
+describe('tryParseToolCall think-scrub mapping', () => {
+  it('maps a tool payload a reasoning block wraps', () => {
+    expect(
+      tryParseToolCall(
+        `${THINK}{"tool_calls":[{"name":"f","arguments":{}}]}${THINK_CLOSE}`
+      )
+    ).toEqual([{ name: 'f', arguments: '{}' }]);
+  });
+
+  it('leaves payloads with surrounding prose to the inline scanner', () => {
+    // The strict parser only maps a full-reply candidate; text before the
+    // payload (inside or outside the tags) is the ANY-offset scan's shape.
+    expect(
+      tryParseToolCall(
+        `${THINK}I will look it up now.${THINK_CLOSE}{"tool_calls":[{"name":"f","arguments":{}}]}`
+      )
+    ).toBeNull();
+    expect(
+      tryParseToolCall(
+        `${THINK}{"tool_calls":[{"name":"f","arguments":{}}]}${THINK_CLOSE}plain summary`
+      )
+    ).toBeNull();
+  });
+
+  it('never maps reasoning prose into calls', () => {
+    expect(tryParseToolCall(`${THINK}I should call the get_weather tool now.${THINK_CLOSE}`)).toBeNull();
+    expect(tryParseToolCall(`${THINK}{"tool_calls" mentioned but never finished${THINK_CLOSE}`)).toBeNull();
+  });
+});
+
+describe('scanInlineToolCall think-scrub and mapping channel', () => {
+  it('maps a think-wrapped payload after released prose', () => {
+    expect(
+      scanInlineToolCall(`Sure, checking now. ${THINKING}thinking${THINKING_CLOSE}{"tool_calls":[{"name":"f"}]}`)
+    ).toEqual([{ name: 'f', arguments: '{}' }]);
+  });
+
+  it('maps payloads interleaved with and wrapped by reasoning tags', () => {
+    expect(
+      scanInlineToolCall(`let me begin${THINK}re going${THINK_CLOSE}{"tool_calls":[{"name":"f","arguments":{}}]}`)
+    ).toEqual([{ name: 'f', arguments: '{}' }]);
+    expect(
+      scanInlineToolCall(
+        `${THINK}{"tool_calls":[{"name":"f","arguments":{}}]}${THINK_CLOSE}plain summary`
+      )
+    ).toEqual([{ name: 'f', arguments: '{}' }]);
+    expect(
+      scanInlineToolCall(`${THINK}musing${THINK_CLOSE}{"tool":"f","parameters":{"a":1}}`)
+    ).toEqual([{ name: 'f', arguments: '{"a":1}' }]);
+  });
+});
+
+describe('toolCallFromUpstreamFrame simple envelope channel', () => {
+  it('maps simple-envelope dictation as inline_json, like the carrier', () => {
+    const recon = newReconSignals();
+    const calls = toolCallFromUpstreamFrame(
+      {},
+      new Set(['get_weather']),
+      recon,
+      { text: `${THINK}thinking${THINK_CLOSE}{"tool":"get_weather","parameters":{"city":"Oslo"}}` }
+    );
+    expect(calls).toEqual([{ name: 'get_weather', arguments: '{"city":"Oslo"}' }]);
+    expect(recon.mappedToToolCalls).toBe(true);
+    expect(recon.decisionReason).toBe('mapped:inline_json');
+  });
+});
+
+// ─── Continuation-turn prompting (Step 8) ───────────────────────────────────
+
+describe('Continuation-turn prompting', () => {
+  it('selectPromptForTurn returns continuation prompt when isContinuation=true', () => {
+    const msg = selectPromptForTurn(true, [weatherTool], 'required');
+    expect(msg).toContain('CONTINUATION');
+    expect(msg).not.toContain('BEHAVIORAL RULE');
+  });
+
+  it('selectPromptForTurn returns first-turn prompt when isContinuation=false', () => {
+    const msg = selectPromptForTurn(false, [weatherTool], 'required');
+    expect(msg).toContain('BEHAVIORAL RULE');
+    expect(msg).not.toContain('CONTINUATION');
+  });
+
+  it('continuation prompt includes synthesis instruction at top', () => {
+    const msg = selectPromptForTurn(true, [weatherTool]);
+    expect(msg).toContain('You just called a tool and received the result above');
+    expect(msg).toContain('Synthesize that tool result');
+  });
+
+  it('continuation prompt includes the tool list', () => {
+    const msg = selectPromptForTurn(true, [weatherTool]);
+    expect(msg).toContain('get_weather');
+  });
+
+  it('continuation prompt rewords mandatory block for continuation context', () => {
+    const msg = selectPromptForTurn(true, [weatherTool], 'required');
+    expect(msg).toContain('synthesize the tool result above');
+    // Must NOT contain the first-turn wording
+    expect(msg).not.toContain('You MUST reply with a tool call');
+  });
+
+  it('continuation prompt omits reassert block even when opts.reassert is true', () => {
+    const msg = selectPromptForTurn(true, [weatherTool], 'required', { reassert: true, reassertToolName: 'get_weather' });
+    expect(msg).not.toContain('MANDATORY FUNCTION CALL (ENFORCED)');
+  });
+});
+
+describe('mustAnswerFromToolResult', () => {
+  it('true when last message is tool and search is not true', () => {
+    expect(mustAnswerFromToolResult({
+      messages: [{ role: 'user' }, { role: 'tool' }],
+    })).toBe(true);
+  });
+
+  it('false when last message is not tool', () => {
+    expect(mustAnswerFromToolResult({
+      messages: [{ role: 'user' }, { role: 'assistant' }],
+    })).toBe(false);
+  });
+
+  it('false when search is explicitly true', () => {
+    expect(mustAnswerFromToolResult({
+      messages: [{ role: 'user' }, { role: 'tool' }],
+      search: true,
+    })).toBe(false);
+  });
+
+  it('false for empty messages', () => {
+    expect(mustAnswerFromToolResult({ messages: [] })).toBe(false);
   });
 });

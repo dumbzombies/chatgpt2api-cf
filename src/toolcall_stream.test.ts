@@ -264,3 +264,199 @@ describe('ToolCallStreamState large tool calls', () => {
     expect(st.finalize()).toEqual([]);
   });
 });
+
+// Fix C2 — one prose byte used to disable detection for the whole turn. The
+// observed upstream failure shape OPENS with prose and only then carries the
+// protocol payload, so the detector must re-arm instead of latching `flushed`.
+describe('ToolCallStreamDetector re-arm after prose (C2)', () => {
+  it('resolves a payload that arrives after prose already shipped', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('I attempted to invoke the')).toEqual({
+      decision: 'flush',
+      text: 'I attempted to invoke the',
+    });
+    // Prose keeps streaming as content, released byte by byte.
+    expect(d.feed('I attempted to invoke the file-writing tool')).toEqual({
+      decision: 'flush',
+      text: '',
+    });
+    // Tail carries the payload: the turn resolves as tool calls.
+    const r = d.feed(
+      'I attempted to invoke the file-writing tool but the workspace tool call {"tool_calls":[{"name":"write_file","arguments":{"path":"hello.txt","content":"hi"}}]}'
+    );
+    expect(r.decision).toBe('emit_tool_calls');
+    expect(r.toolCalls).toEqual([
+      { name: 'write_file', arguments: '{"path":"hello.txt","content":"hi"}' },
+    ]);
+  });
+
+  it('holds a partial carrier opening in the tail instead of flushing it', () => {
+    const d = new ToolCallStreamDetector();
+    d.feed('Here you go: ');
+    expect(d.feed('Here you go: {"tool_ca').decision).toBe('buffer');
+    const r = d.feed('Here you go: {"tool_calls":[{"name":"a","arguments":{}}]}');
+    expect(r.decision).toBe('emit_tool_calls');
+  });
+
+  it('still flushes prose that never carries a payload', () => {
+    const d = new ToolCallStreamDetector();
+    d.feed('Plain prose, no tools here.');
+    expect(d.feed('Plain prose, no tools here. Still prose.')).toEqual({
+      decision: 'flush',
+      text: '',
+    });
+    expect(d.feed('Plain prose, no tools here. Still prose.').decision).toBe('flush');
+  });
+
+  it('releases the unshipped tail at finalize and never re-ships the prefix', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('Prose first.').text).toBe('Prose first.');
+    // Nothing released past the prefix yet.
+    expect(d.feed('Prose first. and more').text).toBe('');
+    const fin = d.finalize();
+    expect(fin.decision).toBe('flush');
+    expect(fin.text).not.toContain('Prose first.');
+  });
+});
+
+// Fix C1 — ToolCallStreamState.adopt delivers calls mapped from an upstream
+// frame rather than from reply text, and never replays the carrier as content.
+describe('ToolCallStreamState.adopt (C1)', () => {
+  it('emits tool_calls for mapped calls and blocks later content', () => {
+    const st = new ToolCallStreamState();
+    const chunks = st.adopt([{ name: 'write_file', arguments: '{"path":"a"}' }], 12);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].delta!.tool_calls![0].function.name).toBe('write_file');
+    expect(st.emittedToolCalls).toBe(true);
+    expect(st.finishReason()).toBe('tool_calls');
+    // Anything after the adoption is protocol text, never content.
+    expect(st.feed('{"tool_calls":[{"name":"x","arguments":{}}]}')).toEqual([]);
+    expect(st.finalize()).toEqual([]);
+  });
+
+  it('honours single-call mode when adopting several calls', () => {
+    const st = new ToolCallStreamState({ singleCall: true, preferredName: 'b' });
+    const chunks = st.adopt(
+      [
+        { name: 'a', arguments: '{}' },
+        { name: 'b', arguments: '{}' },
+      ],
+      4
+    );
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].delta!.tool_calls![0].function.name).toBe('b');
+  });
+});
+
+// Lever 2 — the detector holds and resolves the simple dictation envelope
+// (`{"tool":…}`) exactly like the primary carrier, including the partial
+// opener at the un-released tail; both salvage paths stay keyed to the
+// artifact-shape check, never to a prose answer.
+describe('ToolCallStreamDetector simple envelope', () => {
+  const simpleCall = '{"tool":"get_weather","parameters":{"city":"Tokyo"}}';
+
+  it('buffers a growing simple envelope and emits once complete', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('{"tool":"get_weather","parameters')).toEqual({ decision: 'buffer' });
+    const r = d.feed(simpleCall);
+    expect(r.decision).toBe('emit_tool_calls');
+    expect(r.toolCalls).toEqual([{ name: 'get_weather', arguments: '{"city":"Tokyo"}' }]);
+  });
+
+  it('holds the partial simple header and mid-name prefixes', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('{"tool"')).toEqual({ decision: 'buffer' });
+    expect(d.feed('{"tool":')).toEqual({ decision: 'buffer' });
+    expect(d.feed('{"tool":"get_weather","parame')).toEqual({ decision: 'buffer' });
+  });
+
+  it('flushes plain JSON that merely mentions the simple key', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('{"result": {"tool": 1}}').decision).toBe('buffer');
+    expect(d.finalize().text).toBe('{"result": {"tool": 1}}');
+  });
+
+  it('re-arms for the simple envelope after released prose', () => {
+    const d = new ToolCallStreamDetector();
+    expect(d.feed('Sure, working on it.').decision).toBe('flush');
+    expect(d.feed('Sure, working on it. {"tool":').decision).toBe('buffer');
+    const r = d.feed('Sure, working on it. {"tool":"f","parameters":{}}');
+    expect(r.decision).toBe('emit_tool_calls');
+  });
+});
+
+describe('ToolCallStreamDetector reasoning tags', () => {
+  const tagOpen = '\x3Cthink>';
+  const tagClose = '\x3C/think>';
+
+  it('resolves a tag-wrapped carrier without leaking any content', () => {
+    const st = new ToolCallStreamState();
+    const full = `${tagOpen}reasoning here${tagClose}{"tool_calls":[{"name":"f","arguments":{}}]}`;
+    const chunks = st.feed(full);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0].delta!.tool_calls![0].function.name).toBe('f');
+    expect(st.finalize()).toEqual([]);
+  });
+});
+
+describe('ToolCallStreamState simple envelope', () => {
+  it('emits tool_calls deltas for a complete simple envelope', () => {
+    const st = new ToolCallStreamState();
+    const chunks = st.feed('{"tool":"get_weather","parameters":{"city":"Tokyo"}}');
+    expect(chunks.length).toBe(1);
+    const tc = chunks[0].delta!.tool_calls![0];
+    expect(tc.function).toEqual({ name: 'get_weather', arguments: '{"city":"Tokyo"}' });
+    expect(st.finishReason()).toBe('tool_calls');
+  });
+
+  it('salvages a limit-cut simple envelope instead of shipping the carrier', () => {
+    const st = new ToolCallStreamState();
+    expect(st.feed('{"tool":"sea')).toEqual([]);
+    const drained = st.finalize();
+    expect(drained).toHaveLength(1);
+    expect(drained[0].delta!.tool_calls![0].function).toEqual({ name: 'sea', arguments: '{}' });
+    expect(st.truncatedSalvage).toBe(true);
+    expect(st.finishReason()).toBe('tool_calls');
+  });
+
+  it('still releases a plain JSON answer cut mid-value as content', () => {
+    const st = new ToolCallStreamState();
+    st.feed('{"answer": 4');
+    const drained = st.finalize();
+    expect(drained).toEqual([{ delta: { content: '{"answer": 4' } }]);
+    expect(st.finishReason()).toBe('stop');
+  });
+});
+
+// ─── Continuation-turn streaming (Step 8) ───────────────────────────────────
+
+describe('ToolCallStreamState continuation turn buffer threshold', () => {
+  it('flushes 300-byte prose after 256 bytes in continuation mode', () => {
+    const st = new ToolCallStreamState({ isContinuationTurn: true });
+    // Feed 300 bytes of prose (no tool_calls opener)
+    const prose = 'According to the weather data, '.repeat(10); // ~310 chars
+    const emits = st.feed(prose);
+    // Should have flushed as content, not still buffering
+    const flushed = emits.some((e) => typeof e.delta?.content === 'string' && e.delta.content.length > 0);
+    expect(flushed).toBe(true);
+  });
+
+  it('still detects tool calls under 256 bytes in continuation mode', () => {
+    const st = new ToolCallStreamState({ isContinuationTurn: true });
+    const shortCall = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Oslo"}}]}';
+    expect(shortCall.length).toBeLessThan(256);
+    const emits = st.feed(shortCall);
+    const hasToolCall = emits.some((e) => Array.isArray(e.delta?.tool_calls));
+    expect(hasToolCall).toBe(true);
+  });
+
+  it('non-continuation mode still buffers 300-byte JSON opening', () => {
+    const st = new ToolCallStreamState({ isContinuationTurn: false });
+    // 300-byte string that starts with { (looks like it could be a tool call)
+    const jsonLike = '{' + 'x'.repeat(298) + '"';
+    const emits = st.feed(jsonLike);
+    // Under the 8000-byte default buffer, it stays buffered (no flush yet)
+    const flushed = emits.some((e) => typeof e.delta?.content === 'string' && e.delta.content.length > 0);
+    expect(flushed).toBe(false);
+  });
+});

@@ -16,6 +16,7 @@ import {
   shouldInjectSearchPrompt,
 } from './toolcall_wire';
 import { getModelCatalog } from './catalog';
+import { newReconSignals, scrubThinkBlocks, mustAnswerFromToolResult, type ReconSignals } from './toolcall';
 import {
   pipeOpenAIStream,
   aggregateNonStreamWithSignals,
@@ -45,7 +46,8 @@ export interface AppOptions {
   deviceManager?: DeviceManager;
   /**
    * Override the non-streaming commit deadline (ms) — test seam. Production
-   * uses NONSTREAM_COMMIT_DEADLINE_MS.
+   * reads `env.PRE_COMMIT_DEADLINE_MS` (default 25s, see
+   * resolveCommitDeadlineMs); this option wins when both are present.
    */
   nonStreamCommitDeadlineMs?: number;
   /**
@@ -59,20 +61,31 @@ export interface AppOptions {
 
 /** Refusal patterns anonymous models emit instead of a tool call. */
 const REFUSAL_PATTERNS = [
-  /unable to (access|use|invoke|retrieve|determine)/i,
-  /can'?t (access|use|invoke|determine|retrieve)/i,
-  /cannot (access|use|invoke|determine|retrieve)/i,
+  /unable to (access|use|invoke|retrieve|determine|create|execute|complete|perform|fulfill)/i,
+  /can'?t (access|use|invoke|determine|retrieve|create|execute|complete|perform|fulfill)/i,
+  /cannot (access|use|invoke|determine|retrieve|create|execute|complete|perform|fulfill)/i,
+  /could(?:n'?t| not) (?:\S+\s+)?(?:access|use|invoke|determine|retrieve|create|execute|complete|perform|fulfill)/i,
   /don'?t have (access|the)/i,
   /tool .{0,24}(available|accessible)/i,
   /no access to/i,
   /can'?t determine that from/i,
   /from (public web|public) results/i,
+  /tool .{0,24}returned (?:an )?error/i,
 ];
 
-/** True when a reply looks like a tool refusal rather than a real answer. */
+/**
+ * True when a reply looks like a tool refusal rather than a real answer.
+ * Reasoning blocks (`think`/`thinking` tag pairs) are dropped from a detection
+ * copy before a second match pass, so a refusal a reasoning model buried
+ * inside its reasoning is still caught; raw text is always tested first, so
+ * the scrub can only ever ADD a detection, never remove one. The scrub is a
+ * copy — text that ships as content is never altered.
+ */
 export function looksLikeRefusal(text: string): boolean {
   if (!text) return false;
-  return REFUSAL_PATTERNS.some((p) => p.test(text));
+  const scrubbed = scrubThinkBlocks(text);
+  if (REFUSAL_PATTERNS.some((p) => p.test(text))) return true;
+  return scrubbed !== text && REFUSAL_PATTERNS.some((p) => p.test(scrubbed));
 }
 
 /**
@@ -393,16 +406,6 @@ export function requiredToolName(req: ChatCompletionRequest): string | null {
   return null;
 }
 
-/**
- * True when the turn must be answered from the tool result the caller just
- * supplied (the last message is a tool result) and the caller did not opt
- * into web search. The upstream model treats the search toggle as advisory
- * and may still search — overriding the tool result with web data.
- */
-export function mustAnswerFromToolResult(req: ChatCompletionRequest): boolean {
-  const msgs = req?.messages;
-  return Array.isArray(msgs) && msgs.length > 0 && msgs[msgs.length - 1]?.role === 'tool' && req.search !== true;
-}
 
 /**
  * Validates the request's `tools` array, returning the OpenAI-shaped error or
@@ -590,40 +593,69 @@ export function toolChoiceError(req: ChatCompletionRequest): string | null {
 }
 
 /**
- * True when a completion breaks the request's tool contract: the model neither
- * called a tool nor produced an acceptable plain answer. A refusal-looking
- * reply always qualifies; so does a reply with no visible text at all, which
- * is what upstream returns when its own web search yields nothing. Under a
- * mandatory tool_choice any tool-less reply qualifies, even fluent prose — and
- * a named tool_choice additionally requires the model to have called THAT
- * tool. A plain answer that ran its own web search instead of using the
- * supplied tool result qualifies too.
+ * Verdict for one upstream attempt. Exactly one decision function drives every
+ * branch (streaming pre-commit, non-stream, mandatory preflight), replacing the
+ * ad-hoc contract checks that disagreed with each other: `required` retried
+ * four times, `auto` not at all.
+ *
+ *  - 'ok'    — the attempt answers the caller. `toolCalls` says whether it did
+ *              so with a call (informational: only the honouring report uses it).
+ *  - 'retry' — a fresh attempt can still satisfy the contract.
+ *  - 'fail'  — no retry can help; the caller gets a 502 contract failure.
  */
-export function violatesToolContract(
+export type Verdict =
+  | { kind: 'ok'; toolCalls: boolean }
+  | {
+      kind: 'retry';
+      reason: 'empty' | 'intent_unmapped' | 'required_unmet' | 'refusal' | 'web_search';
+    }
+  | { kind: 'fail'; reason: 'required_unmet' | 'wrong_function' };
+
+/**
+ * Judge one attempt against the request's tool contract.
+ *
+ * Order matters and mirrors the plan: a call is judged first (a named
+ * tool_choice is enforced, not suggested, so calling some OTHER tool is an
+ * unrecoverable wrong_function); then an empty reply retries (Fix B — an empty
+ * 200 is indistinguishable from a deliberate empty answer); then a frame that
+ * reported tool intent the gateway could not map retries (Fix C — the model
+ * believes it dispatched a call); then a mandatory tool_choice treats prose as
+ * a violation; then a refusal retries; a plain answer under "auto" is legal.
+ */
+export function judgeAttempt(
   req: ChatCompletionRequest,
   result: ChatCompletionResponse | null,
+  recon: ReconSignals,
   usedWebSearch = false
-): boolean {
+): Verdict {
   const choice = result?.choices?.[0];
-  if (!choice) return false;
+  if (!choice) return { kind: 'retry', reason: 'empty' };
   const calls = choice.message?.tool_calls ?? [];
   if (calls.length > 0) {
-    // A named tool_choice is enforced, not just suggested: calling some other
-    // tool still breaks the contract the protocol frame demanded.
     const demanded = requiredToolName(req);
-    if (demanded && !calls.some((c) => c.function?.name === demanded)) return true;
-    return false;
+    if (demanded && !calls.some((c) => c.function?.name === demanded)) {
+      return { kind: 'fail', reason: 'wrong_function' };
+    }
+    return { kind: 'ok', toolCalls: true };
   }
-  const content = choice.message?.content ?? '';
-  // An empty reply is not an answer. Upstream closes the turn with no text
-  // when its own web search comes back with zero results, and the caller
-  // cannot tell that apart from a deliberate empty answer — an agent loop
-  // simply ends with no output and no error. Retrying on a fresh device is
-  // the only recovery; the retry budget stays bounded as before.
-  if (content.trim() === '') return true;
-  if (looksLikeRefusal(content)) return true;
-  if (usedWebSearch && mustAnswerFromToolResult(req)) return true;
-  return requiresToolCall(req);
+  const text = choice.message?.content ?? '';
+  if (usedWebSearch && mustAnswerFromToolResult(req)) {
+    // The model searched the web instead of using the tool result the caller
+    // supplied: a fresh device may still answer from it.
+    return { kind: 'retry', reason: 'web_search' };
+  }
+  if (text.trim() === '') return { kind: 'retry', reason: 'empty' };
+  if (recon.sawRecipient || recon.sawFunctionBlock) {
+    return { kind: 'retry', reason: 'intent_unmapped' };
+  }
+  if (requiresToolCall(req) && !mustAnswerFromToolResult(req)) return { kind: 'retry', reason: 'required_unmet' };
+  // A refusal is only retryable on the tool path: a plain chat reply that says
+  // "I can't access that" is a legitimate answer the caller asked for, and the
+  // gateway has never retried it (see the non-tool streaming test).
+  const hasTools =
+    Array.isArray(req.tools) && req.tools.length > 0 && req.tool_choice !== 'none';
+  if (hasTools && looksLikeRefusal(text)) return { kind: 'retry', reason: 'refusal' };
+  return { kind: 'ok', toolCalls: false };
 }
 
 /**
@@ -634,8 +666,29 @@ export function violatesToolContract(
  * commits an early 200 with a chunked body and keeps it warm with whitespace
  * heartbeats (leading whitespace is legal before a JSON value and the final
  * body is still a single JSON.parse-able document).
+ *
+ * 25s is the point where the status code stops being worth anything to a
+ * client that already gave up, while still covering the whole pre-stream phase
+ * (sentinel + prepare + first SSE byte) plus an in-flight retry. Anything that
+ * fails before it keeps its true HTTP status instead of turning into a 200
+ * with an error body.
  */
-const NONSTREAM_COMMIT_DEADLINE_MS = 8000;
+const NONSTREAM_COMMIT_DEADLINE_MS = 25_000;
+
+/**
+ * Resolves the non-streaming commit deadline from `env.PRE_COMMIT_DEADLINE_MS`
+ * (default 25s), same NaN/non-positive fallback style as DEVICE_POOL_SIZE.
+ * Holding the response open longer is what lets a pre-stream upstream failure
+ * (sentinel/prepare errors, 401/403/429) still carry its true status code
+ * instead of being rewritten into a 200 with an error body.
+ */
+export function resolveCommitDeadlineMs(env?: Env, override?: number): number {
+  if (override !== undefined && override > 0) return override;
+  const configured = env?.PRE_COMMIT_DEADLINE_MS
+    ? parseInt(env.PRE_COMMIT_DEADLINE_MS, 10)
+    : NONSTREAM_COMMIT_DEADLINE_MS;
+  return isNaN(configured) || configured < 1 ? NONSTREAM_COMMIT_DEADLINE_MS : configured;
+}
 
 /**
  * SSE keepalive interval. Long upstream waits (especially tool-request
@@ -709,6 +762,103 @@ export function openAIErrorBody(err: unknown): {
   return { status, error: { message, type, param, code } };
 }
 
+/**
+ * Hard cap on upstream session requests per CLIENT request (Fix A1). The
+ * measured 429 pattern — `[(200,21.1),(200,36.0),(200,36.1),(429,4.5)]` — came
+ * from the old `3 × 4` fan-out (streaming loop attempts × retryToolTurn's own
+ * four), which the WAF read as a burst. Every path now shares this budget:
+ * attempt 1 plus at most one retry.
+ */
+export const MAX_UPSTREAM_ATTEMPTS = 2;
+
+/**
+ * Fix A3 — aggregate attempt 1 for a mandatory tool_choice BEFORE committing
+ * the SSE 200, so a violating turn can still answer 502. One-line revert.
+ */
+export const MANDATORY_PREFLIGHT = true;
+
+/** Classify the turn shape for observability (`x-turn-shape` header). */
+function detectTurnShape(messages: OpenAIMessage[], hasTools: boolean): string {
+  if (!Array.isArray(messages) || messages.length === 0) return 'empty';
+  if (!hasTools) return 'plain-chat';
+  const last = messages[messages.length - 1];
+  if (last.role === 'tool') {
+    const hasUser = messages.some((m) => m.role === 'user');
+    return hasUser ? 'tool-result-continuation' : 'tool-only-continuation';
+  }
+  const hasToolCalls = messages.some(
+    (m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+  );
+  return hasToolCalls ? 'subsequent-tool-request' : 'first-tool-request';
+}
+
+/**
+ * A tool contract the gateway could not satisfy, reported as 502 (never 200):
+ * a plain answer under `tool_choice:"required"` (or a call to the wrong named
+ * function) is not a legal completion, and an agent loop that reads it as
+ * "the model chose not to call" corrupts its own history.
+ */
+export function contractFailure(
+  c: import('hono').Context,
+  req: ChatCompletionRequest,
+  verdict: Verdict,
+  attempts: number,
+  recon: ReconSignals,
+  codeOverride?: string,
+  messageOverride?: string
+) {
+  const empty = verdict.kind !== 'ok' && verdict.reason === 'empty';
+  c.header('x-tool-choice', JSON.stringify(req.tool_choice ?? null));
+  c.header('x-tool-choice-honoured', 'false');
+  c.header('x-upstream-attempts', String(attempts));
+  c.header('x-recon-reason', recon.decisionReason);
+  c.header('x-retry-after-ms', String(attempts <= 1 ? 2000 : 5000));
+  const _hasTools502 = Array.isArray(req.tools) && req.tools.length > 0 && req.tool_choice !== 'none';
+  c.header('x-turn-shape', detectTurnShape(req.messages, _hasTools502));
+  const code = codeOverride ?? (empty ? 'upstream_empty_completion' : 'tool_choice_not_honoured');
+  const message =
+    messageOverride ??
+    (empty
+      ? `upstream returned an empty completion after ${attempts} attempt(s): no content and no tool_calls`
+      : `tool_choice=${JSON.stringify(req.tool_choice ?? null)} not honoured after ${attempts} upstream attempt(s): ${
+          verdict.kind === 'ok' ? 'no_tool_call' : verdict.reason
+        }`);
+  // A 502 is a fixed status; the generic cast re-narrows Hono's generic status
+  // type, which `number` widens.
+  return c.json(
+    {
+      error: {
+        message,
+        type: 'server_error',
+        param: code === 'upstream_empty_completion' ? null : 'tool_choice',
+        code,
+      },
+    },
+    502 as ContentfulStatusCode
+  );
+}
+
+/**
+ * Carries a contract verdict out of the non-stream attempt promise so the
+ * handler can answer 502 with the right headers instead of committing a 200.
+ */
+export class ContractFailureError extends Error {
+  readonly verdict: Verdict;
+  readonly recon: ReconSignals;
+  readonly attempts: number;
+  constructor(verdict: Verdict, recon: ReconSignals, attempts: number) {
+    super(
+      `tool_choice not honoured after ${attempts} upstream attempt(s): ${
+        verdict.kind === 'ok' ? 'no_tool_call' : verdict.reason
+      }`
+    );
+    this.name = 'ContractFailureError';
+    this.verdict = verdict;
+    this.recon = recon;
+    this.attempts = attempts;
+  }
+}
+
 /** Observability response headers exposed to browser/CORS clients. */
 export const OBSERVABILITY_HEADERS = [
   'x-device-id',
@@ -720,6 +870,10 @@ export const OBSERVABILITY_HEADERS = [
   'x-used-web-search',
   'x-search-sources-count',
   'x-model-degraded',
+  'x-tool-choice',
+  'x-tool-choice-honoured',
+  'x-upstream-attempts',
+  'x-recon-reason',
 ];
 
 interface RetryArgs {
@@ -730,6 +884,21 @@ interface RetryArgs {
   client: UpstreamClient;
   dm: DeviceManager;
   signal?: AbortSignal;
+  /** Fix A4: this attempt re-asserts the mandatory tool call in the frame. */
+  reassertMandatory?: boolean;
+  /**
+   * Retry hints (gate-a root cause): the device that just failed this client
+   * request, and whether to prefer a fresh/low-use identity over the LRU-oldest
+   * one. A retry that lands on another well-used device reproduces the failure
+   * without spending an extra attempt.
+   */
+  excludeDeviceId?: string;
+  preferLowUseDevice?: boolean;
+  /**
+   * Observes whether a retry attempt is in flight. The non-stream commit
+   * deadline uses it to defer the early 200 until the retry budget is spent.
+   */
+  trackRetry?: (busy: boolean) => void;
 }
 
 interface StreamRetryCtx {
@@ -752,6 +921,16 @@ async function emitStreamMeta(writer: SSEWriter, signals: UpstreamTurnSignals): 
       used_web_search: signals.usedWebSearch,
       search_sources: signals.sourcesCount,
       model_degraded: signals.modelDegraded,
+      // Fix D: tool-choice honouring and the frame-level reconstruction
+      // record. Additive keys only — the one-line `: meta` format is a
+      // contract, so nothing is renamed or removed.
+      tool_choice: signals.toolChoice ?? null,
+      tool_choice_honoured: signals.toolChoiceHonoured !== false,
+      saw_recipient: signals.recon?.sawRecipient === true,
+      saw_function_block: signals.recon?.sawFunctionBlock === true,
+      mapped_to_tool_calls: signals.recon?.mappedToToolCalls === true,
+      decision_reason: signals.recon?.decisionReason ?? 'flush:prose',
+      upstream_attempts: signals.upstreamAttempts ?? 0,
     };
     await writer.write(`: meta ${JSON.stringify(meta)}\n\n`);
   }
@@ -1007,18 +1186,32 @@ async function emitAggregatedAsStream(
       await emitSSE(writer, chunk);
     }
   } else if (text) {
-    const synth = {
-      type: 'message_stream',
-      message: {
-        id: 'synth-retry',
-        author: { role: 'assistant' },
-        status: 'in_progress',
-        metadata: { message_type: 'next' },
-        content: { content_type: 'text', parts: [text] },
-      },
-    };
-    for (const chunk of sp.processEvent(synth)) {
-      await emitSSE(writer, chunk);
+    // Snapshot-diff simulation: feed cumulative prefixes so processEvent's
+    // delta computation (fullClean.slice(prevText.length)) emits one chunk per
+    // step instead of the whole reply in a single burst. ~24 chars per step on
+    // whitespace boundaries mimics upstream snapshot pacing.
+    const STEP = 24;
+    let at = 0;
+    while (at < text.length) {
+      let next = Math.min(at + STEP, text.length);
+      if (next < text.length) {
+        const ws = text.lastIndexOf(' ', next);
+        if (ws > at) next = ws;
+      }
+      const synth = {
+        type: 'message_stream',
+        message: {
+          id: 'synth-retry',
+          author: { role: 'assistant' },
+          status: 'in_progress',
+          metadata: { message_type: 'next' },
+          content: { content_type: 'text', parts: [text.slice(0, next)] },
+        },
+      };
+      for (const chunk of sp.processEvent(synth)) {
+        await emitSSE(writer, chunk);
+      }
+      at = next;
     }
   }
   // The aggregated result was already truncated by its own limiter, so the
@@ -1067,7 +1260,9 @@ async function pipeOpenAIStreamRetrying(
 
   if (!ctx.hasTools) {
     await pipeOpenAIStream(resp, writer, model, req, signal, (signals) =>
-      handleSignals(signals, ctx.deviceId)
+      // One upstream attempt in this path; the reconstruction record travels on
+      // the signals the processor already collected.
+      handleSignals({ ...signals, upstreamAttempts: 1 }, ctx.deviceId)
     );
     return;
   }
@@ -1076,34 +1271,45 @@ async function pipeOpenAIStreamRetrying(
   // call, so a plain answer must not be committed early if it is still a
   // candidate for retry. Under "auto" a non-refusal plain answer is always
   // acceptable, so prose commits as soon as the decision window is filled.
-  const commitOnPlainText = !requiresToolCall(req);
+  const commitOnPlainText = !requiresToolCall(req) || mustAnswerFromToolResult(req);
   const holdOnWebSearch = mustAnswerFromToolResult(req);
 
-  const MAX_STREAM_ATTEMPTS = 3;
   let currentResp: Response = resp;
+  let attempts = 1;
 
-  for (let attempt = 0; attempt < MAX_STREAM_ATTEMPTS; attempt++) {
+  while (true) {
     const sp = new StreamProcessor(model, req);
-    const outcome = await streamAttempt(currentResp, writer, sp, commitOnPlainText, holdOnWebSearch, signal);
+    const outcome = await streamAttempt(
+      currentResp,
+      writer,
+      sp,
+      commitOnPlainText,
+      holdOnWebSearch,
+      signal
+    );
     if (outcome.aborted) return;
 
     if (outcome.committed) {
-      // Already mid-stream on the client: finish this attempt.
+      // Already mid-stream on the client: finish this attempt. A violation is
+      // no longer fixable (no 502 after the first byte), so the honouring
+      // report is the only remedy — the meta line says so.
       for (const chunk of outcome.chunks) {
         await emitSSE(writer, chunk);
       }
       for (const chunk of sp.flush()) {
         await emitSSE(writer, chunk);
       }
-      await handleSignals(sp.signals(), ctx.deviceId);
+      const signals = sp.signals();
+      await handleSignals(
+        signalsWithAttempt(signals, sp.recon, attempts, req, signals.toolChoiceHonoured === true),
+        ctx.deviceId
+      );
       await emitSSE(writer, '[DONE]');
       return;
     }
 
     const chunks = outcome.chunks;
     const sawToolCalls = chunks.some((c) => c.choices?.[0]?.delta?.tool_calls);
-    // Same contract as the non-stream path: a refusal, or any tool-less reply
-    // under a mandatory tool_choice, warrants a retry on a fresh device.
     const bufferedCompletion: ChatCompletionResponse = {
       id: sp.messageId,
       object: 'chat.completion',
@@ -1134,16 +1340,17 @@ async function pipeOpenAIStreamRetrying(
       usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     };
     const primarySignals = sp.signals();
-    const contractViolated = violatesToolContract(req, bufferedCompletion, sp.usedWebSearch);
+    const verdict = judgeAttempt(req, bufferedCompletion, sp.recon, sp.usedWebSearch);
 
-    if (contractViolated && attempt < MAX_STREAM_ATTEMPTS - 1) {
+    if (verdict.kind === 'retry' && attempts < MAX_UPSTREAM_ATTEMPTS) {
       if (primarySignals.modelDegraded && ctx.deviceId) {
         await ctx.dm.retireDevice(ctx.env, ctx.deviceId).catch(() => {});
       }
       try {
         await currentResp.body?.cancel();
       } catch {}
-      const retryResp = await retryToolTurn(ctx.env, {
+      attempts++;
+      const retryResp = await makeUpstreamAttempt(ctx.env, {
         model,
         prompt: ctx.prompt,
         imageRefs: ctx.imageRefs,
@@ -1151,24 +1358,43 @@ async function pipeOpenAIStreamRetrying(
         client: ctx.client,
         dm: ctx.dm,
         signal,
+        reassertMandatory: requiresToolCall(req),
+        // Gate-a root cause: the retry used to take whatever the LRU rotation
+        // handed out next — another well-used device, which reproduced the same
+        // failure. Prefer a fresh/low-use identity and never reuse the one that
+        // just failed. Same attempt budget: this changes WHICH device attempt 2
+        // uses, not how many attempts exist.
+        preferLowUseDevice: true,
+        excludeDeviceId: ctx.deviceId,
       });
       if (retryResp) {
-        if (!violatesToolContract(req, retryResp.result, retryResp.usedWebSearch)) {
+        const retryVerdict = judgeAttempt(
+          req,
+          retryResp.result,
+          retryResp.recon ?? newReconSignals(),
+          retryResp.usedWebSearch
+        );
+        if (retryVerdict.kind === 'ok') {
           // Got a usable answer — stream it out as a synthesized attempt and
           // finish, preserving the streaming contract.
-          await emitAggregatedAsStream(writer, retryResp.result, model, req, {
-            usedWebSearch: retryResp.usedWebSearch,
-            upstreamModel: retryResp.upstreamModel,
-            sourcesCount: retryResp.sourcesCount,
-            modelLimitReached: retryResp.modelLimitReached,
-            modelDegraded: retryResp.modelDegraded,
-          });
+          await emitAggregatedAsStream(
+            writer,
+            retryResp.result,
+            model,
+            req,
+            signalsWithAttempt(
+              retryResp,
+              retryResp.recon ?? newReconSignals(),
+              attempts,
+              req,
+              retryVerdict.toolCalls
+            )
+          );
           return;
         }
       }
-      // Still violating (or retry failed): fall through and emit the attempt we
-      // already held — the client gets a proper reply instead of silence.
-      // This mirrors the non-stream branch which keeps lastResult.
+      // The retry budget is spent or the retry failed: emit the attempt we
+      // already held. Committed bytes must always yield a well-formed turn.
     }
 
     // Committed to this attempt: stream what was held, then the tail.
@@ -1178,81 +1404,228 @@ async function pipeOpenAIStreamRetrying(
     for (const chunk of sp.flush()) {
       await emitSSE(writer, chunk);
     }
-    await handleSignals(primarySignals, ctx.deviceId);
+    await handleSignals(
+      signalsWithAttempt(
+        primarySignals,
+        sp.recon,
+        attempts,
+        req,
+        primarySignals.toolChoiceHonoured === true
+      ),
+      ctx.deviceId
+    );
     await emitSSE(writer, '[DONE]');
     return;
   }
 }
 
 /**
- * Re-runs a tool turn on fresh devices (up to 4 attempts). Returns the first
- * result that satisfies the tool contract (a tool call, or a non-refusal plain
- * answer when no tool_choice was mandatory), or the last result if every
- * attempt violated it. Turn observability signals travel with the result so
+ * Runs EXACTLY ONE upstream attempt on a fresh device and aggregates it
+ * (Fix A1: the old `retryToolTurn` looped four times here, which multiplied
+ * with the streaming loop into the `3 × 4` fan-out that tripped the WAF).
+ *
+ * Returns null when the attempt could not reach a completion at all; the
+ * caller owns the single retry decision. Turn signals travel with the result so
  * callers can report headers and retire silently downgraded devices.
  */
-async function retryToolTurn(
+async function makeUpstreamAttempt(
   env: Env,
   args: RetryArgs
 ): Promise<({ result: ChatCompletionResponse; deviceId: string } & UpstreamTurnSignals) | null> {
-  const { model, prompt, imageRefs, req, client, dm, signal } = args;
-  let lastResult: ({ result: ChatCompletionResponse; deviceId: string } & UpstreamTurnSignals) | null = null;
-  for (let i = 0; i < 4; i++) {
-    let deviceId = '';
+  const { model, prompt, imageRefs, req, client, dm, signal, trackRetry, reassertMandatory } = args;
+  let deviceId = '';
+  // Announce the attempt up front and clear it on every exit path: the caller's
+  // commit deadline defers its early 200 while this is set, because an attempt
+  // in flight still owns the true status code.
+  trackRetry?.(true);
+  try {
+    const device = await dm.getHealthyDevice(env, client, {
+      preferLowUse: args.preferLowUseDevice === true,
+      excludeId: args.excludeDeviceId,
+    });
+    deviceId = device.id;
+    let messageContent: Record<string, any> | undefined;
+    let mimeTypes: string[] | undefined;
+    if (imageRefs.length > 0) {
+      const resolved: ResolvedImage[] = [];
+      const mimeSet = new Set<string>();
+      for (const ref of imageRefs) {
+        const img = await resolveImage(ref, (u, init) => fetch(u, { ...init, signal }));
+        const sniffed = sniffImageMime(img.bytes);
+        const mimeType = sniffed === 'application/octet-stream' ? img.mimeType : sniffed;
+        const { fileId } = await uploadImage({
+          client,
+          deviceId: device.id,
+          imageBytes: img.bytes,
+          mimeType,
+          fileName: `image.${defaultExtensionForMime(mimeType)}`,
+          signal,
+        });
+        mimeSet.add(mimeType);
+        resolved.push({ fileId, sizeBytes: img.bytes.byteLength, width: img.width, height: img.height, mimeType });
+      }
+      messageContent = buildMultimodalContent(lastUserMessageText(req.messages), resolved);
+      mimeTypes = [...mimeSet];
+    }
+    const anonBody = buildAnonRequestBodyWithTools(req as any, {
+      prompt,
+      messageContent,
+      attachmentMimeTypes: mimeTypes,
+      // Fix A4: the retry attempt re-asserts the mandatory call in the frame.
+      reassertMandatory,
+    });
+    const conduitToken = await client.prepare(device.id, device.sentinelToken!, anonBody, signal);
+    const resp = await client.conversation(
+      device.id,
+      device.sentinelToken!,
+      conduitToken,
+      anonBody,
+      signal
+    );
+    const attempt = await aggregateNonStreamWithSignals(resp, model, req);
+    if (attempt.modelDegraded) {
+      await dm.retireDevice(env, device.id).catch(() => {});
+    }
+    return { ...attempt, deviceId: device.id };
+  } catch (err) {
+    if (
+      deviceId &&
+      err instanceof StatusError &&
+      (err.status === 429 || err.status === 403 || err.status === 401)
+    ) {
+      await dm.reportCooldown(env, deviceId, err).catch(() => {});
+    }
+    return null;
+  } finally {
+    trackRetry?.(false);
+  }
+}
+
+/** Outcome of the shared attempt loop (A1/A3/B): one decision for every mode. */
+type AttemptDecision =
+  | {
+      kind: 'ok';
+      result: ChatCompletionResponse;
+      signals: UpstreamTurnSignals;
+      recon: ReconSignals;
+      attempts: number;
+      toolCalls: boolean;
+      /**
+       * The device whose upstream turn produced `signals`. Retirement must
+       * follow this id, not the caller's originally selected one: on a
+       * retry-won turn they are different devices, and evicting the wrong one
+       * is pool churn that leaves the live pool full of well-used identities.
+       */
+      deviceId: string;
+    }
+  | { kind: 'fail'; verdict: Verdict; recon: ReconSignals; attempts: number };
+
+/**
+ * The single attempt loop every non-streaming path shares (Fix A1): aggregate
+ * attempt 1, judge it, and spend at most ONE retry on a fresh device with the
+ * re-assertion wording (A4). Returns either a usable completion or the verdict
+ * that must become a 502.
+ *
+ * `firstResp` is the already-opened attempt-1 response; the retry opens its own.
+ */
+async function decideAttempts(
+  env: Env,
+  args: RetryArgs,
+  firstResp: Response,
+  liveSignals: UpstreamTurnSignals,
+  onRetry?: (busy: boolean) => void
+): Promise<AttemptDecision> {
+  const { model, req, deviceId: firstDeviceId } = args;
+  // Whose turn the winning signals belong to; the retry replaces it when it
+  // produces a result.
+  let producerDeviceId = firstDeviceId ?? '';
+  const first = await aggregateNonStreamWithSignals(firstResp, model, req, liveSignals);
+  let attempts = 1;
+  let result = first.result;
+  let recon: ReconSignals = first.recon ?? newReconSignals();
+  let usedWebSearch = first.usedWebSearch;
+  let signals = first as UpstreamTurnSignals;
+  let verdict = judgeAttempt(req, result, recon, usedWebSearch);
+
+  if (verdict.kind === 'retry' && attempts < MAX_UPSTREAM_ATTEMPTS) {
     try {
-      const device = await dm.getHealthyDevice(env, client);
-      deviceId = device.id;
-      let messageContent: Record<string, any> | undefined;
-      let mimeTypes: string[] | undefined;
-      if (imageRefs.length > 0) {
-        const resolved: ResolvedImage[] = [];
-        const mimeSet = new Set<string>();
-        for (const ref of imageRefs) {
-          const img = await resolveImage(ref, (u, init) => fetch(u, { ...init, signal }));
-          const sniffed = sniffImageMime(img.bytes);
-          const mimeType = sniffed !== 'application/octet-stream' ? sniffed : img.mimeType;
-          const { fileId } = await uploadImage({
-            client,
-            deviceId: device.id,
-            imageBytes: img.bytes,
-            mimeType,
-            fileName: `image.${defaultExtensionForMime(mimeType)}`,
-            signal,
-          });
-          mimeSet.add(mimeType);
-          resolved.push({ fileId, sizeBytes: img.bytes.byteLength, width: img.width, height: img.height, mimeType });
-        }
-        messageContent = buildMultimodalContent(
-          lastUserMessageText(req.messages),
-          resolved
-        );
-        mimeTypes = [...mimeSet];
-      }
-      const anonBody = buildAnonRequestBodyWithTools(req as any, {
-        prompt,
-        messageContent,
-        attachmentMimeTypes: mimeTypes,
-      });
-      const conduitToken = await client.prepare(device.id, device.sentinelToken!, anonBody, signal);
-      const resp = await client.conversation(device.id, device.sentinelToken!, conduitToken, anonBody, signal);
-      const attempt = await aggregateNonStreamWithSignals(resp, model, req);
-      if (attempt.modelDegraded) {
-        await dm.retireDevice(env, device.id).catch(() => {});
-      }
-      lastResult = { ...attempt, deviceId: device.id };
-      // Accept when the tool contract is satisfied: a tool call, or (absent a
-      // mandatory tool_choice) any non-refusal plain answer.
-      if (!violatesToolContract(req, attempt.result, attempt.usedWebSearch)) {
-        return lastResult;
-      }
-    } catch (err) {
-      if (deviceId && err instanceof StatusError && (err.status === 429 || err.status === 403 || err.status === 401)) {
-        await dm.reportCooldown(env, deviceId, err).catch(() => {});
-      }
-      // keep trying
+      await firstResp.body?.cancel();
+    } catch {}
+    attempts++;
+    // Gate-a root cause: the retry used to land on whatever the LRU rotation
+    // handed out next — typically ANOTHER well-used device, which reproduces
+    // the same failure. `preferLowUseDevice` picks the uncooled device with the
+    // lowest useCount and `excludeDeviceId` keeps it off the identity that just
+    // failed. Same attempt budget: this changes WHICH device attempt 2 uses,
+    // never how many attempts exist (MAX_UPSTREAM_ATTEMPTS stays 2).
+    const second = await makeUpstreamAttempt(env, {
+      ...args,
+      trackRetry: onRetry,
+      // A4: the retry re-asserts the mandate in the protocol frame (wording
+      // only — the upstream exposes no native tool-choice knob).
+      reassertMandatory: requiresToolCall(req),
+      preferLowUseDevice: true,
+      excludeDeviceId: firstDeviceId,
+    });
+    if (second) {
+      result = second.result;
+      recon = second.recon ?? newReconSignals();
+      usedWebSearch = second.usedWebSearch;
+      signals = second;
+      producerDeviceId = second.deviceId;
+      verdict = judgeAttempt(req, result, recon, usedWebSearch);
     }
   }
-  return lastResult;
+
+  // Three things are fatal once the retry budget is spent (never a 200 that
+  // contradicts the request): a judge 'fail' (wrong_function cannot be retried
+  // into the right function), an empty completion (Fix B — an empty 200 is
+  // indistinguishable from a deliberate empty answer, in EVERY mode), and a
+  // mandatory tool_choice the turn did not satisfy (Fix A — "retry or error").
+  //
+  // A refusal under "auto" stays a 200: the reply is a legal answer shape, so
+  // the spent budget means shipping the held attempt rather than replacing a
+  // readable answer with an error.
+  const mandatoryUnmet = requiresToolCall(req) && !mustAnswerFromToolResult(req) && (verdict.kind !== 'ok' || !verdict.toolCalls);
+  const empty = verdict.kind !== 'ok' && verdict.reason === 'empty';
+  if (verdict.kind === 'fail' || empty || mandatoryUnmet) {
+    const failed: Verdict =
+      verdict.kind === 'fail'
+        ? verdict
+        : empty
+          ? { kind: 'fail', reason: 'empty' }
+          : { kind: 'fail', reason: 'required_unmet' };
+    return { kind: 'fail', verdict: failed, recon, attempts };
+  }
+
+  const toolCalls = verdict.kind === 'ok' ? verdict.toolCalls : false;
+  return {
+    kind: 'ok',
+    result,
+    signals: signalsWithAttempt(signals, recon, attempts, req, toolCalls),
+    recon,
+    attempts,
+    toolCalls,
+    deviceId: producerDeviceId,
+  };
+}
+
+/** Signals for a turn whose reconstruction record and attempt count are known. */
+function signalsWithAttempt(
+  base: UpstreamTurnSignals,
+  recon: ReconSignals,
+  attempts: number,
+  req: ChatCompletionRequest,
+  toolCalls: boolean
+): UpstreamTurnSignals {
+  const demanded = requiresToolCall(req);
+  return {
+    ...base,
+    toolChoice: req.tool_choice ?? null,
+    toolChoiceHonoured: demanded ? toolCalls : true,
+    recon: { ...recon },
+    upstreamAttempts: attempts,
+  };
 }
 
 /**
@@ -1260,7 +1633,6 @@ async function retryToolTurn(
  */
 export function createApp(options?: AppOptions) {
   const app = new Hono<{ Bindings: Env }>();
-  const commitDeadlineMs = options?.nonStreamCommitDeadlineMs ?? NONSTREAM_COMMIT_DEADLINE_MS;
   const keepAliveMs = options?.keepAliveIntervalMs ?? SSE_PING_INTERVAL_MS;
 
   // Enable CORS for all routes and expose observability headers
@@ -1679,6 +2051,7 @@ export function createApp(options?: AppOptions) {
     // so the retry loop and downstream uses share this value.
     const hasTools =
       Array.isArray(req.tools) && req.tools.length > 0 && req.tool_choice !== 'none';
+    const turnShape = detectTurnShape(req.messages, hasTools);
     const imageRefs = req.messages.flatMap((m) => collectImageRefs(m.content as any));
 
     // A request with no user turn, no attachment, no tool result and no
@@ -1887,6 +2260,66 @@ export function createApp(options?: AppOptions) {
     c.header('x-device-max-uses', String(maxDeviceUses));
     c.header('x-search-enabled', String(searchEnabled));
     c.header('x-search-prompt-injected', String(searchPromptInjected));
+    c.header('x-turn-shape', turnShape);
+
+    // Fix A3 — mandatory preflight. `streamSSE` has already committed the 200
+    // by the time a mid-stream violation is visible, so a plain answer under
+    // tool_choice:"required" could only ever be a misleading 200. For exactly
+    // those requests, decide on an aggregated attempt 1 (plus at most one
+    // retry) BEFORE opening the stream, so a violating turn answers 502. Cost:
+    // mandatory turns lose incremental typing — they are agent turns, and
+    // correctness wins. `auto` and tool-less requests stay incremental.
+    if (req.stream && MANDATORY_PREFLIGHT && requiresToolCall(req) && !mustAnswerFromToolResult(req)) {
+      const preflightSignals: UpstreamTurnSignals = {
+        usedWebSearch: false,
+        upstreamModel: '',
+        sourcesCount: 0,
+        modelLimitReached: false,
+        modelDegraded: false,
+      };
+      const decision = await decideAttempts(
+        c.env,
+        { model, prompt, imageRefs, req, client, dm, signal, deviceId: selectedDeviceId },
+        upstreamResp!,
+        preflightSignals
+      );
+      if (decision.kind === 'fail') {
+        return contractFailure(c, req, decision.verdict, decision.attempts, decision.recon);
+      }
+      c.header('x-upstream-model', decision.signals.upstreamModel || 'unknown');
+      c.header('x-used-web-search', String(decision.signals.usedWebSearch));
+      c.header('x-search-sources-count', String(decision.signals.sourcesCount));
+      c.header('x-model-degraded', String(decision.signals.modelDegraded));
+      c.header('x-tool-choice', JSON.stringify(req.tool_choice ?? null));
+      c.header('x-tool-choice-honoured', String(decision.signals.toolChoiceHonoured === true));
+      c.header('x-upstream-attempts', String(decision.attempts));
+      c.header('x-recon-reason', decision.recon.decisionReason);
+      c.header('x-turn-shape', turnShape);
+      if (decision.signals.modelDegraded && decision.deviceId) {
+        await dm.retireDevice(c.env, decision.deviceId).catch(() => {});
+      }
+      if (decision.attempts > 1 || decision.signals.modelDegraded) {
+        c.header('x-device-id', 'rotated');
+      }
+      return streamSSE(c, async (sseStream) => {
+        const ping = setInterval(() => {
+          void sseStream.write(': ping\n\n').catch(() => {});
+        }, keepAliveMs);
+        const stopPing = () => clearInterval(ping);
+        sseStream.onAbort(stopPing);
+        try {
+          await emitAggregatedAsStream(
+            sseStream,
+            decision.result,
+            model,
+            req,
+            decision.signals
+          );
+        } finally {
+          stopPing();
+        }
+      });
+    }
 
     if (req.stream) {
       return streamSSE(c, async (sseStream) => {
@@ -1920,10 +2353,12 @@ export function createApp(options?: AppOptions) {
     // it. Give the request one more round on a fresh device when detected.
     //
     // Commit deadline: generation can outlast a client's read-idle timeout, so
-    // once NONSTREAM_COMMIT_DEADLINE_MS elapses without a result we commit a
-    // 200 early and stream whitespace heartbeats (legal before a JSON value)
-    // until the real body is ready. Browsers and SDKs reset read timers on
-    // those bytes; the final document is still one JSON.parse-able value.
+    // once PRE_COMMIT_DEADLINE_MS elapses without a result we commit a 200
+    // early and stream whitespace heartbeats (legal before a JSON value) until
+    // the real body is ready. Browsers and SDKs reset read timers on those
+    // bytes; the final document is still one JSON.parse-able value. Anything
+    // that fails before the deadline keeps its true HTTP status code, and the
+    // deadline never fires while a refusal retry is still in flight.
     const liveSignals: UpstreamTurnSignals = {
       usedWebSearch: false,
       upstreamModel: '',
@@ -1938,45 +2373,74 @@ export function createApp(options?: AppOptions) {
       liveSignals.modelLimitReached = sig.modelLimitReached;
       liveSignals.modelDegraded = sig.modelDegraded;
     };
+    /**
+     * True while a refusal retry is still inside its own attempt budget. The
+     * commit deadline defers past its deadline while this is set: committing a
+     * 200 mid-retry would freeze the status of a request whose retry is still
+     * the thing that decides it.
+     */
+    let retryInFlight = false;
+
+    // One judge for every mode (A2) and one attempt budget (A1): the retry
+    // runs inside resultPromise so the commit deadline can defer its early 200
+    // while an attempt is in flight (trackRetry).
+    /** Latest attempt decision, for the non-stream honouring headers (Fix D). */
+    let settled: AttemptDecision | null = null;
 
     const resultPromise = (async (): Promise<ChatCompletionResponse> => {
-      const first = await aggregateNonStreamWithSignals(upstreamResp!, model, req, liveSignals);
-      syncSignals(first);
-      let result = first.result;
-      let activeDeviceId = selectedDeviceId;
-      let finalSignals: UpstreamTurnSignals = first;
-      if (hasTools && violatesToolContract(req, result, first.usedWebSearch)) {
-        if (first.modelDegraded && selectedDeviceId) {
-          await dm.retireDevice(c.env, selectedDeviceId).catch(() => {});
+      const decision = await decideAttempts(
+        c.env,
+        { model, prompt, imageRefs, req, client, dm, signal, deviceId: selectedDeviceId },
+        upstreamResp!,
+        liveSignals,
+        (busy) => {
+          retryInFlight = busy;
         }
-        try {
-          await upstreamResp!.body?.cancel();
-        } catch {}
-        const retryResp = await retryToolTurn(c.env, {
-          model, prompt, imageRefs, req, client, dm, signal,
-        });
-        if (retryResp) {
-          result = retryResp.result;
-          activeDeviceId = retryResp.deviceId;
-          finalSignals = retryResp;
-          syncSignals(retryResp);
-          deviceRotated = true;
-        }
+      );
+      syncSignals(decision.kind === 'ok' ? decision.signals : liveSignals);
+      settled = decision;
+      if (decision.kind === 'fail') {
+        // Committed bytes are never produced here: the caller turns this into
+        // a 502 before any body is written.
+        throw new ContractFailureError(decision.verdict, decision.recon, decision.attempts);
       }
-      if (finalSignals.modelDegraded && activeDeviceId) {
-        await dm.retireDevice(c.env, activeDeviceId).catch(() => {});
+      if (decision.attempts > 1) deviceRotated = true;
+      // Retirement follows the device that PRODUCED the degraded signal.
+      // Retiring `selectedDeviceId` unconditionally on a retry-won turn evicted
+      // a healthy attempt-1 device — pool churn that left gate (a) retrying onto
+      // mid-life identities. `makeUpstreamAttempt` has already retired the
+      // retry's own device, so this is a no-op there and the sole retirement
+      // when the retry produced no result at all.
+      if (decision.signals.modelDegraded && decision.deviceId) {
+        await dm.retireDevice(c.env, decision.deviceId).catch(() => {});
       }
-      return result;
+      return decision.result;
     })();
 
-    const deadlineTimer = Promise.withResolvers<'timeout'>();
-    const deadlineId = setTimeout(() => deadlineTimer.resolve('timeout'), commitDeadlineMs);
-    const deadline = await Promise.race([
-      resultPromise.then((result) => ({ settled: true as const, result })),
-      deadlineTimer.promise.then(() => ({ settled: false as const })),
-    ]);
-    if (deadline.settled) {
-      clearTimeout(deadlineId);
+    // Deadline resolution: env override (PRE_COMMIT_DEADLINE_MS) first, then the
+    // test seam, then the 25s default.
+    const commitDeadlineMs = resolveCommitDeadlineMs(c.env, options?.nonStreamCommitDeadlineMs);
+    // Race the result against the deadline — but never commit early while a
+    // refusal retry is still warranted: when the timer fires with retryInFlight
+    // set, a fresh window is armed instead, so a retry that is still deciding
+    // the request keeps ownership of the status code. The retry budget is
+    // bounded (4 attempts), so this loop terminates.
+    let deadline:
+      | { settled: true; result: ChatCompletionResponse }
+      | { settled: true; error: unknown }
+      | { settled: false };
+    while (true) {
+      const timer = Promise.withResolvers<'timeout'>();
+      const timerId = setTimeout(() => timer.resolve('timeout'), commitDeadlineMs);
+      deadline = await Promise.race([
+        resultPromise.then(
+          (result) => ({ settled: true as const, result }),
+          (error: unknown) => ({ settled: true as const, error })
+        ),
+        timer.promise.then(() => ({ settled: false as const })),
+      ]);
+      clearTimeout(timerId);
+      if (deadline.settled || !retryInFlight) break;
     }
 
     // Header must be set before the body commits; the retry runs inside
@@ -1989,8 +2453,24 @@ export function createApp(options?: AppOptions) {
     c.header('x-used-web-search', String(liveSignals.usedWebSearch));
     c.header('x-search-sources-count', String(liveSignals.sourcesCount));
     c.header('x-model-degraded', String(liveSignals.modelDegraded));
+    // Fix D: the tool-choice honouring report, mirrored as non-stream headers
+    // and exposed through CORS (OBSERVABILITY_HEADERS).
+    if (settled && settled.kind === 'ok') {
+      c.header('x-tool-choice', JSON.stringify(req.tool_choice ?? null));
+      c.header('x-tool-choice-honoured', String(settled.signals.toolChoiceHonoured === true));
+      c.header('x-upstream-attempts', String(settled.attempts));
+      c.header('x-recon-reason', settled.recon.decisionReason);
+      c.header('x-turn-shape', turnShape);
+    }
 
     if (deadline.settled) {
+      if ('error' in deadline) {
+        const err = deadline.error;
+        if (err instanceof ContractFailureError) {
+          return contractFailure(c, req, err.verdict, err.attempts, err.recon);
+        }
+        throw err;
+      }
       return c.json(deadline.result);
     }
 
@@ -2021,6 +2501,33 @@ export function createApp(options?: AppOptions) {
             if (alive) controller.enqueue(encoder.encode(JSON.stringify(result)));
           } catch (err) {
             if (alive) {
+              const contract =
+                err instanceof ContractFailureError
+                  ? {
+                      error: {
+                        message: err.message,
+                        type: 'server_error',
+                        param: 'tool_choice',
+                        code:
+                          err.verdict.kind !== 'ok' && err.verdict.reason === 'empty'
+                            ? 'upstream_empty_completion'
+                            : 'tool_choice_not_honoured',
+                      },
+                    }
+                  : null;
+              if (contract) {
+                try {
+                  controller.enqueue(encoder.encode(JSON.stringify(contract)));
+                } catch {
+                  alive = false;
+                }
+                alive = false;
+                clearInterval(hb);
+                try {
+                  controller.close();
+                } catch {}
+                return;
+              }
               const { error } = openAIErrorBody(err);
               try {
                 controller.enqueue(encoder.encode(JSON.stringify({ error })));

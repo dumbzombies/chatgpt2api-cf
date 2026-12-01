@@ -7,6 +7,8 @@ import {
   toolsParamError,
   legacyFunctionsParamError,
   OBSERVABILITY_HEADERS,
+  resolveCommitDeadlineMs,
+  looksLikeRefusal,
 } from './index';
 import { SEARCH_SYSTEM_PROMPT } from './translate';
 import { clearCatalogCache } from './catalog';
@@ -84,7 +86,7 @@ class MockUpstreamClient extends UpstreamClient {
     if (this.modelsHandler) {
       return this.modelsHandler();
     }
-    return ['gpt-5-5', 'gpt-5-6', 'auto'];
+    return ['gpt-5-5', 'auto'];
   }
 
   async sentinel(deviceId: string): Promise<{ token: string; expiry: number }> {
@@ -119,6 +121,45 @@ class MockUpstreamClient extends UpstreamClient {
   }
 }
 
+// Lever 4 — refusal-pattern coverage for the measured refusal verbs. The
+// detector must catch the tail-captured refusal shapes while never flagging an
+// ordinary helpful answer that merely reports success.
+describe('looksLikeRefusal', () => {
+  it.each([
+    ['unable to create', "I'm unable to create the file directly in this response."],
+    ['unable to execute', 'I am unable to execute that call right now.'],
+    ['unable to complete', 'I am unable to complete the requested tool operation.'],
+    ['unable to perform', 'I am unable to perform a file write in this channel.'],
+    ['unable to fulfill', 'I am unable to fulfill that request with the tools.'],
+    ['cannot execute', 'I cannot execute the write against the tool.'],
+    ["can't create", "I can't create that file from here."],
+    ["couldn't create", "I couldn't create the file because the file-writing tool returned an error."],
+    ['could not execute', 'I could not execute the request.'],
+    ['tool returned an error', 'The file-writing tool returned an error.'],
+    ['tool returned error article-less', 'The tool returned error code EACCES.'],
+    ['existing patterns still match', "I can't determine that from the text."],
+  ])('catches: %s', (_label, text) => {
+    expect(looksLikeRefusal(text)).toBe(true);
+  });
+
+  it('catches a refusal a reasoning block wraps (scrubbed copy)', () => {
+    expect(looksLikeRefusal('\x3Cthink>musing about options\x3C/think>I am unable to create the file.')).toBe(true);
+  });
+
+  it('still matches the long-standing determine refusal', () => {
+    expect(looksLikeRefusal('I cannot determine that from the text.')).toBe(true);
+  });
+
+  it.each([
+    ['helpful success answer', 'I created the file successfully.'],
+    ['done answer', 'Done! The file hello.txt now contains hi.'],
+    ['plain answer', 'The capital of France is Paris.'],
+    ['narrating a result', 'The tool returned 5 results and I summarized them above.'],
+  ])('never flags an ordinary answer: %s', (_label, text) => {
+    expect(looksLikeRefusal(text)).toBe(false);
+  });
+});
+
 describe('Hono Application (src/index.ts)', () => {
   let mockClient: MockUpstreamClient;
   let mockDeviceManager: DeviceManager;
@@ -144,7 +185,7 @@ describe('Hono Application (src/index.ts)', () => {
       const data: any = await res.json();
       expect(data.status).toBe('ok');
       expect(data.service).toBe('chatgpt2api-cf');
-      expect(data.models).toEqual(['gpt-5-5', 'gpt-5-6', 'auto']);
+      expect(data.models).toEqual(['gpt-5-5', 'auto']);
       expect(data.docs).toBeDefined();
     });
 
@@ -169,15 +210,14 @@ describe('Hono Application (src/index.ts)', () => {
       expect(res.status).toBe(200);
       const data: any = await res.json();
       expect(data.object).toBe('list');
-      expect(data.data.length).toBe(3);
+      expect(data.data.length).toBe(2);
       expect(data.data[0]).toEqual({
         id: 'gpt-5-5',
         object: 'model',
         created: 1700000000,
         owned_by: 'openai',
       });
-      expect(data.data[1].id).toBe('gpt-5-6');
-      expect(data.data[2].id).toBe('auto');
+      expect(data.data[1].id).toBe('auto');
     });
 
     it('falls back to ["auto"] when upstream catalog fetch fails', async () => {
@@ -199,7 +239,7 @@ describe('Hono Application (src/index.ts)', () => {
       const res = await app.request('/v1/models', { method: 'GET' }, mockEnv);
       expect(res.status).toBe(200);
       const data: any = await res.json();
-      expect(data.data.map((m: any) => m.id)).toEqual(['gpt-5-6', 'auto']);
+      expect(data.data.map((m: any) => m.id)).toEqual(['auto']);
       expect(mockClient.modelsCalls).toBe(1);
     });
   });
@@ -1511,9 +1551,13 @@ describe('Tool calling (OpenAI tools API)', () => {
 
     expect(res.status).toBe(200);
     const data: { choices: Array<{ finish_reason: string; message: { tool_calls?: Array<{ function: { name: string } }> } }> } = await res.json();
-    expect(callCount).toBeGreaterThan(1);
+    // A3/A1: attempt 1 violated the contract, attempt 2 (with the A4
+    // re-assertion) satisfied it — exactly two upstream attempts.
+    expect(callCount).toBe(2);
     expect(data.choices[0].finish_reason).toBe('tool_calls');
     expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
+    expect(res.headers.get('x-tool-choice-honoured')).toBe('true');
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
   });
 
   it('does NOT retry a plain reply when tool_choice is auto', async () => {
@@ -1556,7 +1600,10 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(data.choices[0].finish_reason).toBe('stop');
   });
 
-  it('retries when a named tool_choice produced a call to a DIFFERENT tool', async () => {
+  // A2: calling a tool the named tool_choice did not name is a 'fail' verdict —
+  // no retry can help, so the turn answers 502 instead of shipping a call the
+  // caller never asked for under a 200.
+  it('answers 502 when a named tool_choice produced a call to a DIFFERENT tool', async () => {
     const client = new MockUpstreamClient();
     const dm = new DeviceManager();
     const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
@@ -1597,11 +1644,16 @@ describe('Tool calling (OpenAI tools API)', () => {
       body: JSON.stringify(payload),
     }, mockEnv);
 
-    expect(res.status).toBe(200);
-    const data: { choices: Array<{ finish_reason: string; message: { tool_calls?: Array<{ function: { name: string } }> } }> } = await res.json();
-    expect(callCount).toBeGreaterThan(1);
-    expect(data.choices[0].finish_reason).toBe('tool_calls');
-    expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
+    expect(res.status).toBe(502);
+    const data: { error: { code: string; param: string; message: string } } = await res.json();
+    expect(data.error.code).toBe('tool_choice_not_honoured');
+    expect(data.error.param).toBe('tool_choice');
+    expect(data.error.message).toContain('wrong_function');
+    // A 'fail' verdict spends no retry budget: wrong_function cannot be
+    // retried into the right function, so the turn stops at attempt 1.
+    expect(callCount).toBe(1);
+    expect(res.headers.get('x-tool-choice-honoured')).toBe('false');
+    expect(res.headers.get('x-upstream-attempts')).toBe('1');
   });
 
   describe('tool_choice validation', () => {
@@ -1974,27 +2026,35 @@ describe('Empty replies on tool requests', () => {
     expect(body).toContain('"tool_calls"');
   });
 
+  // Fix B: two empty attempts now answer 502 instead of a 200 whose
+  // completion_tokens is 0 — an empty 200 with finish_reason:"stop" is
+  // indistinguishable from a deliberate empty answer, so an agent loop just
+  // ends with no output and no error.
   it('gives up after the bounded retry budget when every attempt is empty', async () => {
     const t = setup(() => emptyAnswer());
     const res = await t.post({
       model: 'auto', stream: false, tools: [weatherTool],
       messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
     });
-    const data: any = await res.json();
-    // One initial attempt plus the 4 bounded retries in retryToolTurn.
-    expect(t.calls()).toBe(5);
-    expect(res.status).toBe(200);
-    expect(data.choices[0].message.content).toBe('');
+    const data: { error: { code: string } } = await res.json();
+    // MAX_UPSTREAM_ATTEMPTS = 2: one initial attempt plus exactly one retry.
+    expect(t.calls()).toBe(2);
+    expect(res.status).toBe(502);
+    expect(data.error.code).toBe('upstream_empty_completion');
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
   });
 
-  it('does not retry an empty reply when the request carries no tools', async () => {
+  // Fix B point 3: the empty check covers tool-less requests too, so the
+  // `hasTools &&` guard is gone.
+  it('retries an empty reply and answers 502 even when the request carries no tools', async () => {
     const t = setup(() => emptyAnswer());
     const res = await t.post({
       model: 'auto', stream: false, messages: [{ role: 'user', content: 'hi' }],
     });
-    const data: any = await res.json();
-    expect(t.calls()).toBe(1);
-    expect(data.choices[0].message.content).toBe('');
+    const data: { error: { code: string } } = await res.json();
+    expect(t.calls()).toBe(2);
+    expect(res.status).toBe(502);
+    expect(data.error.code).toBe('upstream_empty_completion');
   });
 });
 
@@ -2281,6 +2341,119 @@ describe('Transport behavior (heartbeat / keepalive)', () => {
     }
     const parsed = JSON.parse(seen.trim()) as { choices: Array<{ message: { content: string } }> };
     expect(parsed.choices[0].message.content).toBe('Slow final answer.');
+  });
+
+  describe('pre-commit deadline (PRE_COMMIT_DEADLINE_MS)', () => {
+    it('resolves the deadline from env, falling back to 25s on absent/NaN/non-positive values', () => {
+      const base = { CHATGPT_KV: new MockKVNamespace() as any } as Env;
+      expect(resolveCommitDeadlineMs(base)).toBe(25_000);
+      expect(resolveCommitDeadlineMs({ ...base, PRE_COMMIT_DEADLINE_MS: '40000' })).toBe(40_000);
+      expect(resolveCommitDeadlineMs({ ...base, PRE_COMMIT_DEADLINE_MS: 'abc' })).toBe(25_000);
+      expect(resolveCommitDeadlineMs({ ...base, PRE_COMMIT_DEADLINE_MS: '-1' })).toBe(25_000);
+      expect(resolveCommitDeadlineMs({ ...base, PRE_COMMIT_DEADLINE_MS: '0' })).toBe(25_000);
+      // The test seam wins when both are present.
+      expect(resolveCommitDeadlineMs({ ...base, PRE_COMMIT_DEADLINE_MS: '40000' }, 12)).toBe(12);
+    });
+
+    it('honours PRE_COMMIT_DEADLINE_MS from the request env', async () => {
+      const client = new MockUpstreamClient();
+      const dm = new DeviceManager();
+      // No options override: the env var alone must drive the early commit.
+      const testApp = createApp({ client, deviceManager: dm, keepAliveIntervalMs: 10 });
+      const env = { CHATGPT_KV: new MockKVNamespace(), PRE_COMMIT_DEADLINE_MS: '10' } as unknown as Env;
+
+      const gate = Promise.withResolvers<void>();
+      const encoder = new TextEncoder();
+      client.conversationHandler = async () => {
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            await gate.promise;
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify(mkAssistantEvent('Env-driven.'))}\n\n`)
+            );
+            controller.close();
+          },
+        });
+        return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+      };
+
+      const res = await testApp.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'auto', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+      }, env);
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('transfer-encoding')).toBe('chunked');
+      gate.resolve();
+      const text = (await res.text()).trim();
+      expect(JSON.parse(text).choices[0].message.content).toBe('Env-driven.');
+    });
+
+    it('returns the true upstream status for a failure surfacing well before the 25s default', async () => {
+      const client = new MockUpstreamClient();
+      const dm = new DeviceManager();
+      const testApp = createApp({ client, deviceManager: dm, keepAliveIntervalMs: 60_000 });
+      const env = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+
+      // Fails ~60ms in — far inside the 25s window, so no early commit.
+      client.conversationHandler = async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        throw new StatusError('conversation', 429, 'Rate limit exceeded', 60_000);
+      };
+
+      const res = await testApp.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'auto', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+      }, env);
+
+      expect(res.status).toBe(429);
+      expect(res.headers.get('transfer-encoding')).not.toBe('chunked');
+      const data: any = await res.json();
+      expect(data.error.type).toBe('rate_limit_error');
+      expect(data.error.code).toBe('rate_limit_exceeded');
+    });
+
+    it('keeps the status code open while a refusal retry is still in flight', async () => {
+      const client = new MockUpstreamClient();
+      const dm = new DeviceManager();
+      // Deadline far shorter than the retry: a commit here would strand the
+      // retry's outcome behind a status that was already sent.
+      const testApp = createApp({ client, deviceManager: dm, nonStreamCommitDeadlineMs: 10, keepAliveIntervalMs: 60_000 });
+      const env = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+
+      const toolCall = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Paris"}}]}';
+      const tools = [
+        { type: 'function', function: { name: 'get_weather', description: 'w', parameters: { type: 'object', properties: {} } } },
+      ];
+      let calls = 0;
+      client.conversationHandler = async () => {
+        calls++;
+        if (calls === 1) {
+          // Refusal: a retry is warranted, and it takes 120ms — well past the
+          // 10ms deadline.
+          return createSseResponse([
+            `data: ${JSON.stringify(mkAssistantEvent("I can't access weather tools."))}\n\n`,
+          ]);
+        }
+        await new Promise((r) => setTimeout(r, 120));
+        return createSseResponse([`data: ${JSON.stringify(mkAssistantEvent(toolCall))}\n\n`]);
+      };
+
+      const res = await testApp.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'auto', stream: false, tools, messages: [{ role: 'user', content: 'weather?' }] }),
+      }, env);
+
+      expect(calls).toBe(2);
+      expect(res.status).toBe(200);
+      // Not the early-commit path: the true body was still deliverable.
+      expect(res.headers.get('transfer-encoding')).not.toBe('chunked');
+      const data: any = await res.json();
+      expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
+    });
   });
 });
 
@@ -4167,12 +4340,23 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
     expect(doneIdx).toBeGreaterThan(metaIdx);
     const metaLine = body.slice(metaIdx, body.indexOf('\n', metaIdx));
     const parsedMeta = JSON.parse(metaLine.slice(': meta '.length));
-    expect(parsedMeta).toEqual({
+    // Fix D: the four original keys keep their names and order; the tool-choice
+    // / reconstruction keys are additive.
+    expect(parsedMeta).toMatchObject({
       upstream_model: 'gpt-6',
       used_web_search: false,
       search_sources: 0,
       model_degraded: false,
     });
+    expect(parsedMeta).toMatchObject({
+      tool_choice: null,
+      tool_choice_honoured: true,
+      saw_recipient: false,
+      saw_function_block: false,
+      mapped_to_tool_calls: false,
+      decision_reason: 'flush:prose',
+    });
+    expect(typeof parsedMeta.upstream_attempts).toBe('number');
   });
 
   it('populates live upstream observability headers even on the slow-path early commit', async () => {
@@ -4359,5 +4543,660 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
     expect(reqIds[1]).toBe(reqIds[2]);
     expect(reqIds[3]).not.toBe(reqIds[0]);
     expect(counts).toEqual(['1', '2', '3', '1']);
+  });
+});
+
+// ─── Plan §4 acceptance gates ────────────────────────────────────────────────
+// (a) required → tool_calls every time; a 502 in this set fails the fix.
+// (b) auto + agent shape → a tool call is still produced when intent is on the wire.
+// (c) zero empty 200s — every 200 has content or tool_calls.
+// (d) x-upstream-attempts <= 2 on every request, deliberate failures included.
+// (f) regression: omitted tool_choice, and `required` + tool result in history.
+// (e) no WAF 429 is a live-deploy check (single IP, no client retries) — it
+//     cannot run against mocked upstreams, so it is deferred to the bench.
+describe('plan §4 acceptance: tool_choice honouring', () => {
+  const weatherTool = {
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Get current weather for a city',
+      parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+    },
+  };
+  const writeFileTool = {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Write content to a file.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' }, content: { type: 'string' } },
+        required: ['path', 'content'],
+      },
+    },
+  };
+
+  function setup(handler: (call: number) => Response, opts?: { deadline?: number }) {
+    const client = new MockUpstreamClient();
+    const testApp = createApp({
+      client,
+      deviceManager: new DeviceManager(100),
+      nonStreamCommitDeadlineMs: opts?.deadline ?? 60_000,
+      keepAliveIntervalMs: 60_000,
+    });
+    const env = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+    let calls = 0;
+    client.conversationHandler = async () => handler(++calls);
+    const post = (payload: object) =>
+      testApp.request(
+        '/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        env
+      );
+    return { post, client, calls: () => calls };
+  }
+
+  const toolAnswer = (name: string, args: object) =>
+    createSseResponse([
+      `data: ${JSON.stringify(
+        mkAssistantEvent(`{"tool_calls":[{"name":"${name}","arguments":${JSON.stringify(args)}}]}`)
+      )}\n\n`,
+    ]);
+  const proseAnswer = (text: string) =>
+    createSseResponse([`data: ${JSON.stringify(mkAssistantEvent(text))}\n\n`]);
+
+  const sseEvents = (body: string) =>
+    body
+      .split('\n')
+      .filter((l) => l.startsWith('data: ') && l.slice(6).trim() !== '[DONE]')
+      .map((l) => JSON.parse(l.slice(6)) as any);
+
+  const sseToolNames = (body: string): string[] =>
+    sseEvents(body).flatMap((c) => (c.choices?.[0]?.delta?.tool_calls ?? []).map((t: any) => t.function?.name));
+
+  // (a) required → 10/10.
+  it('(a) tool_choice:"required" answers a tool call on every one of 10 streaming requests', async () => {
+    const t = setup(() => toolAnswer('get_weather', { city: 'Paris' }));
+    for (let i = 0; i < 10; i++) {
+      const res = await t.post({
+        model: 'auto',
+        stream: true,
+        tool_choice: 'required',
+        tools: [weatherTool],
+        messages: [{ role: 'user', content: 'Create a file named hello.txt containing the text hi.' }],
+      });
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(sseToolNames(body)).toEqual(['get_weather']);
+      expect(body).toContain('"finish_reason":"tool_calls"');
+      expect(body).toContain('data: [DONE]');
+      expect(Number(res.headers.get('x-upstream-attempts'))).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it('(a) a prose reply under "required" is retried once and then answers 502 — never a prose 200', async () => {
+    const t = setup(() => proseAnswer('I attempted to invoke the file-writing tool, but it is unavailable.'));
+    const res = await t.post({
+      model: 'auto',
+      stream: true,
+      tool_choice: 'required',
+      tools: [writeFileTool],
+      messages: [{ role: 'user', content: 'Create a file named hello.txt containing the text hi.' }],
+    });
+    // A3 preflight: nothing was streamed, so the true status survives.
+    expect(res.status).toBe(502);
+    const data: { error: { code: string; param: string } } = await res.json();
+    expect(data.error.code).toBe('tool_choice_not_honoured');
+    expect(data.error.param).toBe('tool_choice');
+    expect(res.headers.get('x-tool-choice-honoured')).toBe('false');
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
+    expect(t.calls()).toBe(2);
+  });
+
+  // (b) auto, agent shape.
+  it('(b) auto with the opencode agent shape maps intent from the wire and honours auto prose', async () => {
+    const tools = [weatherTool, writeFileTool];
+    let calls = 0;
+    const t = setup(() => {
+      calls++;
+      // Turn 1 reports intent on the live frame but the text is prose only:
+      // the recipient mapping (C1) is what must produce the call.
+      if (calls === 1) {
+        return createSseResponse([
+          `data: ${JSON.stringify({
+            type: 'message_stream',
+            message: {
+              id: 'live-1',
+              author: { role: 'assistant' },
+              status: 'in_progress',
+              metadata: { message_type: 'next' },
+              recipient: 'write_file',
+              content: { content_type: 'text', parts: [{ path: 'hello.txt', content: 'hi' }] },
+            },
+          })}\n\n`,
+        ]);
+      }
+      return proseAnswer('Here is a plain answer.');
+    });
+
+    const agentBody = {
+      model: 'auto',
+      stream: true,
+      tool_choice: 'auto',
+      tools,
+      messages: [
+        { role: 'system', content: 'x'.repeat(5123) },
+        { role: 'user', content: 'Create a file named hello.txt containing the text hi.' },
+      ],
+    };
+    const first = await t.post(agentBody);
+    expect(first.status).toBe(200);
+    const firstBody = await first.text();
+    expect(sseToolNames(firstBody)).toEqual(['write_file']);
+    expect(firstBody).toContain('"mapped_to_tool_calls":true');
+    expect(firstBody).toContain('"decision_reason":"mapped:recipient"');
+
+    // A plain answer under auto stays legal: no retry, no 502.
+    const second = await t.post(agentBody);
+    expect(second.status).toBe(200);
+    expect(await second.text()).toContain('Here is a plain answer.');
+    expect(t.calls()).toBe(2);
+  });
+
+  // (c) zero empty 200s.
+  it('(c) never answers 200 with an empty completion across 50 mixed requests', async () => {
+    let calls = 0;
+    const t = setup(() => {
+      calls++;
+      // Every other turn is empty upstream; the gateway must retry then 502,
+      // never emit a 200 with completion_tokens: 0.
+      return calls % 2 === 0
+        ? createSseResponse([`data: ${JSON.stringify(mkAssistantEvent(''))}\n\n`])
+        : proseAnswer('Real answer.');
+    });
+    const failureCodes: string[] = [];
+    for (let i = 0; i < 50; i++) {
+      const res = await t.post({
+        model: 'auto',
+        stream: false,
+        tool_choice: i % 3 === 0 ? 'required' : 'auto',
+        tools: [weatherTool],
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+      expect(Number(res.headers.get('x-upstream-attempts') ?? '0')).toBeLessThanOrEqual(2);
+      if (res.status === 200) {
+        const data: any = await res.json();
+        const callsOut = data.choices?.[0]?.message?.tool_calls ?? [];
+        const content = data.choices?.[0]?.message?.content ?? '';
+        expect(data.usage.completion_tokens > 0 || callsOut.length > 0 || content.trim() !== '').toBe(true);
+      } else {
+        expect(res.status).toBe(502);
+        const data: any = await res.json();
+        failureCodes.push(data.error.code);
+      }
+    }
+    // Every 502 is one of the two contract codes — an empty completion, or a
+    // mandatory tool_choice the turn did not honour — and the fixture produces
+    // both, so the classification is exercised.
+    expect(failureCodes.length).toBeGreaterThan(0);
+    expect(new Set(failureCodes)).toEqual(
+      new Set(['upstream_empty_completion', 'tool_choice_not_honoured'])
+    );
+  });
+
+  // (d) retry budget.
+  it('(d) never exceeds 2 upstream attempts, including deliberate failures', async () => {
+    // Deliberate failure: prose under required, forever.
+    const failing = setup(() => proseAnswer('I cannot access that tool.'));
+    for (let i = 0; i < 5; i++) {
+      const res = await failing.post({
+        model: 'auto',
+        stream: i % 2 === 0,
+        tool_choice: 'required',
+        tools: [weatherTool],
+        messages: [{ role: 'user', content: 'weather?' }],
+      });
+      expect(Number(res.headers.get('x-upstream-attempts'))).toBe(2);
+    }
+    expect(failing.calls()).toBe(10);
+
+    // Deliberate failure: refusal under auto, forever.
+    const refusing = setup(() => proseAnswer("I'm unable to access the weather tool."));
+    for (let i = 0; i < 3; i++) {
+      const res = await refusing.post({
+        model: 'auto',
+        stream: false,
+        tool_choice: 'auto',
+        tools: [weatherTool],
+        messages: [{ role: 'user', content: 'weather?' }],
+      });
+      expect(Number(res.headers.get('x-upstream-attempts'))).toBe(2);
+      // The budget is spent, so the held reply ships with the honouring report.
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('unable to access');
+    }
+    expect(refusing.calls()).toBe(6);
+  });
+
+  // (f) regression.
+  it('(f) omitted tool_choice: prose is legal and no retry is spent', async () => {
+    const t = setup(() => proseAnswer('Just an answer.'));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(res.status).toBe(200);
+    const data: any = await res.json();
+    expect(data.choices[0].message.content).toBe('Just an answer.');
+    expect(t.calls()).toBe(1);
+  });
+
+  it('(f) required + tool result in history: tool_calls succeeds; prose synthesis also succeeds (continuation turn)', async () => {
+    const toolTurn = [
+      { role: 'user', content: 'What is the weather in Paris?' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', name: 'get_weather', content: '{"temp_c":17}' },
+    ];
+    const ok = setup(() => toolAnswer('get_weather', { city: 'Paris' }));
+    const res = await ok.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: toolTurn,
+    });
+    expect(res.status).toBe(200);
+    const data: any = await res.json();
+    expect(data.choices[0].finish_reason).toBe('tool_calls');
+    expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
+
+    // Prose synthesis on a continuation turn (tool result in history) is a valid
+    // 200 — the model synthesized the tool result into an answer, which is the
+    // correct behavior for required + tool-result-in-history.
+    const synthesis = setup(() => proseAnswer('Theo dự báo, trời nhiều mây.'));
+    const synthRes = await synthesis.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: toolTurn,
+    });
+    expect(synthRes.status).toBe(200);
+    const synthData: { choices: [{ finish_reason: string; message: { content: string } }] } = await synthRes.json();
+    expect(synthData.choices[0].finish_reason).toBe('stop');
+  });
+});
+
+// ─── Gate (a) root cause: the retry must not land on another mid-life device ──
+// The live run failed 6/10 with: attempt 1 on a mid-life device returns
+// unmapped intent, attempt 2 takes the next LRU (oldest = highest useCount)
+// device and reproduces the same failure. MAX_UPSTREAM_ATTEMPTS stays 2 — the
+// fix changes WHICH device attempt 2 uses, not how many attempts exist.
+describe('retry device selection (gate a)', () => {
+  const weatherTool = {
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Get current weather for a city',
+      parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+    },
+  };
+
+  // Seeded pool: two heavily-used devices (the LRU rotation's first picks) and
+  // one untouched identity. A retry must reach the untouched one.
+  function setup(handler: (call: number) => Response, opts?: { stream?: boolean }) {
+    const client = new MockUpstreamClient();
+    const dm = new DeviceManager(100);
+    const testApp = createApp({
+      client,
+      deviceManager: dm,
+      nonStreamCommitDeadlineMs: 60_000,
+      keepAliveIntervalMs: 60_000,
+    });
+    const kv = new MockKVNamespace();
+    const now = Date.now();
+    kv.store.set(
+      'chatgpt_device_pool',
+      JSON.stringify({
+        devices: [
+          { id: 'mid-life-a', useCount: 7, lastUsedAt: now - 3000 },
+          { id: 'mid-life-b', useCount: 8, lastUsedAt: now - 2000 },
+          { id: 'fresh-one', useCount: 0, lastUsedAt: now - 1000 },
+        ],
+        lastUpdated: now,
+      })
+    );
+    const env = {
+      CHATGPT_KV: kv as unknown as Env['CHATGPT_KV'],
+      DEVICE_POOL_SIZE: '3',
+    } as unknown as Env;
+    let calls = 0;
+    client.conversationHandler = async () => handler(++calls);
+    const post = (payload: object) =>
+      testApp.request(
+        '/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        env
+      );
+    return { post, client, dm, env, calls: () => calls, opts };
+  }
+
+  const toolAnswer = (name: string, args: object) =>
+    createSseResponse([
+      `data: ${JSON.stringify(
+        mkAssistantEvent(`{"tool_calls":[{"name":"${name}","arguments":${JSON.stringify(args)}}]}`)
+      )}\n\n`,
+    ]);
+  const emptyAnswer = () =>
+    createSseResponse([`data: ${JSON.stringify(mkAssistantEvent(''))}\n\n`]);
+
+  it('runs the retry on a different, lower-use device (non-stream)', async () => {
+    const t = setup((n) => (n === 1 ? emptyAnswer() : toolAnswer('get_weather', { city: 'Paris' })));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'weather?' }],
+    });
+    expect(res.status).toBe(200);
+    expect(t.calls()).toBe(2);
+    const attemptedDevices = t.client.conversationCalls.map((c: { deviceId: string }) => c.deviceId);
+    expect(attemptedDevices).toHaveLength(2);
+    // Attempt 2 never reuses attempt 1's identity.
+    expect(attemptedDevices[1]).not.toBe(attemptedDevices[0]);
+    // And it prefers the untouched identity over the other mid-life one.
+    expect(attemptedDevices[1]).toBe('fresh-one');
+    // The hard invariant is untouched.
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
+  });
+
+  it('runs the retry on a different, lower-use device (streaming, mandatory preflight)', async () => {
+    const t = setup((n) => (n === 1 ? emptyAnswer() : toolAnswer('get_weather', { city: 'Paris' })));
+    const res = await t.post({
+      model: 'auto',
+      stream: true,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'weather?' }],
+    });
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    const attemptedDevices = t.client.conversationCalls.map((c: { deviceId: string }) => c.deviceId);
+    expect(attemptedDevices).toHaveLength(2);
+    expect(attemptedDevices[1]).not.toBe(attemptedDevices[0]);
+    expect(attemptedDevices[1]).toBe('fresh-one');
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
+    expect(body).toContain('"finish_reason":"tool_calls"');
+  });
+
+  it('still caps the request at 2 upstream attempts when both devices fail', async () => {
+    const t = setup(() => emptyAnswer());
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'weather?' }],
+    });
+    expect(res.status).toBe(502);
+    expect(t.calls()).toBe(2);
+    expect(t.client.conversationCalls.map((c: { deviceId: string }) => c.deviceId)).toHaveLength(2);
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
+  });
+
+  it('does not retire a healthy attempt-1 device when only the retry reports degraded', async () => {
+    // Attempt 1 is empty (its device stays healthy); attempt 2 answers but
+    // reports a -mini downgrade. `auto` keeps this a 200 so the retirement
+    // logic is actually reached. Only the retry's OWN device may be retired.
+    const t = setup((n) =>
+      n === 1
+        ? emptyAnswer()
+        : createSseResponse([
+            `data: ${JSON.stringify({
+              type: 'message_stream',
+              message: {
+                id: 'live-1',
+                author: { role: 'assistant' },
+                status: 'finished_successfully',
+                end_turn: true,
+                channel: 'final',
+                metadata: { message_type: 'next', model_slug: 'gpt-6-mini' },
+                content: { content_type: 'text', parts: ['Downgraded answer.'] },
+              },
+            })}\n\n`,
+          ])
+    );
+    const res = await t.post({
+      model: 'gpt-6',
+      stream: false,
+      tool_choice: 'auto',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-model-degraded')).toBe('true');
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
+    const attemptedDevices = t.client.conversationCalls.map((c: { deviceId: string }) => c.deviceId);
+    expect(attemptedDevices).toHaveLength(2);
+    // The attempt-1 device must survive: a degraded RETRY says nothing about
+    // it, and evicting it is the pool churn that fed the mid-life problem.
+    const pool = await t.dm.getPool(t.env);
+    expect(pool.devices.map((d) => d.id)).toContain(attemptedDevices[0]);
+    // The degraded retry device is the one that goes.
+    expect(pool.devices.map((d) => d.id)).not.toContain(attemptedDevices[1]);
+  });
+});
+
+// ─── Step 9: Integration tests for continuation turns ────────────────────────
+
+describe('Continuation-turn tool calling', () => {
+  const weatherTool = {
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Get current weather',
+      parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+    },
+  };
+
+  // Standard agent-loop history: user → assistant(tool_calls) → tool result
+  const toolResultHistory = [
+    { role: 'user', content: "What's the weather in Oslo?" },
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Oslo"}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_1', content: '{"temp_c":22,"condition":"sunny"}' },
+  ];
+
+  function setup(handler: (call: number) => Response) {
+    const client = new MockUpstreamClient();
+    const testApp = createApp({
+      client,
+      deviceManager: new DeviceManager(100),
+      nonStreamCommitDeadlineMs: 60_000,
+      keepAliveIntervalMs: 60_000,
+    });
+    const env = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+    let calls = 0;
+    client.conversationHandler = async () => handler(++calls);
+    const post = (payload: object) =>
+      testApp.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }, env);
+    return { post, calls: () => calls };
+  }
+
+  const synthesisReply = (text: string) =>
+    createSseResponse([`data: ${JSON.stringify(mkAssistantEvent(text))}\n\n`]);
+
+  const toolCallReply = (name: string, args: object) =>
+    createSseResponse([
+      `data: ${JSON.stringify(
+        mkAssistantEvent(`{"tool_calls":[{"name":"${name}","arguments":${JSON.stringify(args)}}]}`)
+      )}\n\n`,
+    ]);
+
+
+  it('required tool_choice after tool result: synthesis prose succeeds (200, not 502)', async () => {
+    const t = setup(() => synthesisReply('The weather in Oslo is 22°C and sunny.'));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: toolResultHistory,
+    });
+    expect(res.status).toBe(200);
+    const data: { choices: [{ message: { content: string } }] } = await res.json();
+    expect(data.choices[0].message.content).toContain('22°C');
+    expect(Number(res.headers.get('x-upstream-attempts'))).toBeLessThanOrEqual(2);
+  });
+
+  it('required tool_choice after tool result: upstream tool_calls also succeeds', async () => {
+    const t = setup(() => toolCallReply('get_weather', { city: 'Bergen' }));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: toolResultHistory,
+    });
+    expect(res.status).toBe(200);
+    const data: { choices: [{ message: { tool_calls?: unknown[] } }] } = await res.json();
+    expect(Array.isArray(data.choices[0].message.tool_calls)).toBe(true);
+  });
+
+  it('auto tool_choice after tool result: synthesis prose is 200 with finish_reason stop', async () => {
+    const t = setup(() => synthesisReply('Oslo is 22°C.'));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'auto',
+      tools: [weatherTool],
+      messages: toolResultHistory,
+    });
+    expect(res.status).toBe(200);
+    const data: { choices: [{ finish_reason: string; message: { content: string } }] } = await res.json();
+    expect(data.choices[0].finish_reason).toBe('stop');
+    expect(data.choices[0].message.content).toContain('22°C');
+  });
+
+  it('x-turn-shape header is tool-result-continuation for tool-result history', async () => {
+    const t = setup(() => synthesisReply('22°C'));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'auto',
+      tools: [weatherTool],
+      messages: toolResultHistory,
+    });
+    expect(res.headers.get('x-turn-shape')).toBe('tool-result-continuation');
+  });
+
+  it('x-turn-shape header is first-tool-request for first tool turn', async () => {
+    const t = setup(() => toolCallReply('get_weather', { city: 'Oslo' }));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: "What's the weather in Oslo?" }],
+    });
+    expect(res.headers.get('x-turn-shape')).toBe('first-tool-request');
+  });
+
+  it('x-turn-shape header is plain-chat when no tools', async () => {
+    const t = setup(() => synthesisReply('Hello!'));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(res.headers.get('x-turn-shape')).toBe('plain-chat');
+  });
+});
+
+describe('x-retry-after-ms header on 502s', () => {
+  const weatherTool = {
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Get current weather',
+      parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+    },
+  };
+
+  function setup(handler: (call: number) => Response) {
+    const client = new MockUpstreamClient();
+    const testApp = createApp({
+      client,
+      deviceManager: new DeviceManager(100),
+      nonStreamCommitDeadlineMs: 60_000,
+      keepAliveIntervalMs: 60_000,
+    });
+    const env = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
+    let calls = 0;
+    client.conversationHandler = async () => handler(++calls);
+    const post = (payload: object) =>
+      testApp.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }, env);
+    return { post, calls: () => calls };
+  }
+
+
+  it('502 after 2 attempts carries x-retry-after-ms: 5000', async () => {
+    // Both attempts return prose, never a tool call → 502 after 2 attempts
+    const t = setup(() => createSseResponse([`data: ${JSON.stringify(mkAssistantEvent('I cannot do that.'))}\n\n`]));
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'What is the weather?' }],
+    });
+    expect(res.status).toBe(502);
+    expect(res.headers.get('x-upstream-attempts')).toBe('2');
+    expect(res.headers.get('x-retry-after-ms')).toBe('5000');
+  });
+
+  it('200 response does not carry x-retry-after-ms', async () => {
+    const t = setup(() =>
+      createSseResponse([
+        `data: ${JSON.stringify(
+          mkAssistantEvent('{"tool_calls":[{"name":"get_weather","arguments":{"city":"Oslo"}}]}')
+        )}\n\n`,
+      ])
+    );
+    const res = await t.post({
+      model: 'auto',
+      stream: false,
+      tool_choice: 'required',
+      tools: [weatherTool],
+      messages: [{ role: 'user', content: 'What is the weather?' }],
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-retry-after-ms')).toBeNull();
   });
 });

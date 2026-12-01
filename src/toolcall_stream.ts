@@ -1,10 +1,9 @@
 import {
   isTruncatedToolCallPrefix,
   MAX_PARSE_LENGTH,
-  tryParseToolCall,
-  tryParseTruncatedToolCall,
-  stripGenuiMarkers,
+  scanInlineToolCall,
   selectSingleToolCall,
+  tryParseTruncatedToolCall,
   type ParsedToolCall,
 } from './toolcall';
 
@@ -29,10 +28,40 @@ export interface DetectorDecision {
   text?: string;
 }
 
+/** The protocol carrier opening, searched in the not-yet-released tail. */
+const INLINE_TOOL_CALL_OPENER = '{"tool_calls":[';
+/** The simple dictation envelope opening the parser also accepts. */
+const INLINE_SIMPLE_CALL_OPENER = '{"tool":';
+/** Both envelope openers the text scan must hold and resolve. */
+const TOOL_CALL_OPENERS = [INLINE_TOOL_CALL_OPENER, INLINE_SIMPLE_CALL_OPENER];
+
+/** True when `text` carries either envelope opener anywhere. */
+function includesToolCallOpener(text: string): boolean {
+  return TOOL_CALL_OPENERS.some((opener) => text.includes(opener));
+}
+
+/**
+ * True when the text ENDS on a prefix of either opener: the carrier may still
+ * complete on the next snapshot, so those tail bytes must be held rather than
+ * flushed as prose. Works for both shapes because each opener is itself a
+ * prefix-check target.
+ */
+function holdsPartialOpener(tail: string): boolean {
+  return TOOL_CALL_OPENERS.some((opener) => opener.startsWith(tail.slice(-opener.length)));
+}
+
 export class ToolCallStreamDetector {
   private readonly maxBuffer: number;
-  private flushed = false;
   private emitted = false;
+  /**
+   * How many leading bytes of the accumulated text have already been released
+   * to the client as content. Re-arming from here (instead of latching a
+   * one-way `flushed` flag) is what lets a reply that OPENS with prose and only
+   * later carries the carrier JSON still resolve into tool calls: the observed
+   * upstream failure shape was prose first, payload second, and one prose byte
+   * used to disable detection for the whole turn.
+   */
+  private contentFlushedAt = 0;
   /** Latest accumulated text, kept so finalize() can release a stuck buffer. */
   private lastText = '';
 
@@ -42,10 +71,24 @@ export class ToolCallStreamDetector {
       typeof mb === 'number' && Number.isFinite(mb) && mb > 0 ? mb : DEFAULT_MAX_TOOLCALL_BUFFER;
   }
 
+  /**
+   * Record that the caller released the first `length` bytes as content (the
+   * state machine slices its own deltas, so it is the authority on how much
+   * has shipped; the detector only needs the offset to re-arm from).
+   */
+  markReleased(length: number): void {
+    if (length > this.contentFlushedAt) this.contentFlushedAt = length;
+  }
+
+  /** Stop producing decisions: the turn resolved outside the text scan. */
+  markEmitted(): void {
+    this.emitted = true;
+  }
+
   feed(accumulatedText: string): DetectorDecision {
     this.lastText = accumulatedText;
 
-    if (this.flushed || this.emitted) {
+    if (this.emitted) {
       return { decision: 'flush', text: '' };
     }
 
@@ -57,32 +100,51 @@ export class ToolCallStreamDetector {
       return { decision: 'buffer' };
     }
 
-    // Fast rejection: a plain reply never opens with { or a ```json fence.
-    // (The old TOOLCALL_OPENERS.includes(firstChar) check could never match
-    // its '```' element — firstChar is one char — so spelling out '{' plus
-    // the ```json prefix below preserves the exact original semantics.)
-    const firstChar = trimmed[0];
-    if (firstChar !== '{' && !trimmed.startsWith('```json')) {
-      this.flushed = true;
-      return { decision: 'flush', text: raw };
+    // A partial carrier opening at the very end may still complete on the next
+    // snapshot, so it must be held rather than flushed as prose.
+    if (raw.length <= this.contentFlushedAt) {
+      return { decision: 'flush', text: '' };
+    }
+    const tail = raw.slice(this.contentFlushedAt);
+    const partialOpener = holdsPartialOpener(tail);
+
+    // Nothing released yet: the reply may still BE the protocol payload.
+    if (this.contentFlushedAt === 0) {
+      const opensWithJson = trimmed[0] === '{' || trimmed.startsWith('```json');
+      if (!opensWithJson && !includesToolCallOpener(raw)) {
+        this.contentFlushedAt = raw.length;
+        return { decision: 'flush', text: raw };
+      }
+      // Oversize: beyond what the parser would ever accept, so it cannot
+      // resolve into a tool call — flush as plain text.
+      if (raw.length > this.maxBuffer) {
+        this.contentFlushedAt = raw.length;
+        return { decision: 'flush', text: raw };
+      }
+      const parsed = scanInlineToolCall(raw, { salvageTruncated: false });
+      if (parsed && parsed.length > 0) {
+        this.emitted = true;
+        return { decision: 'emit_tool_calls', toolCalls: parsed };
+      }
+      return { decision: 'buffer' };
     }
 
-    // Oversize: beyond what tryParseToolCall would ever accept, so it cannot
-    // resolve into a tool call — flush as plain text.
-    if (raw.length > this.maxBuffer) {
-      this.flushed = true;
-      return { decision: 'flush', text: raw };
+    // Re-arm: prose was already released, so only a carrier that appears after
+    // the released prefix can still resolve. Snapshots are cumulative, so the
+    // tail is everything not yet shipped.
+    if (raw.length - this.contentFlushedAt > this.maxBuffer) {
+      this.contentFlushedAt = raw.length;
+      return { decision: 'flush', text: tail };
     }
-
-    // Try a complete parse. tryParseToolCall only succeeds on full JSON.
-    const cleaned = stripGenuiMarkers(raw);
-    const parsed = tryParseToolCall(cleaned);
-    if (parsed) {
+    if (!includesToolCallOpener(tail) && !partialOpener) {
+      return { decision: 'flush', text: '' };
+    }
+    const fromTail = scanInlineToolCall(tail, { salvageTruncated: false });
+    if (fromTail && fromTail.length > 0) {
       this.emitted = true;
-      return { decision: 'emit_tool_calls', toolCalls: parsed };
+      return { decision: 'emit_tool_calls', toolCalls: fromTail };
     }
-
-    // Incomplete JSON: keep buffering while small enough.
+    // Incomplete carrier in the tail: hold it until the next snapshot.
     return { decision: 'buffer' };
   }
 
@@ -97,11 +159,12 @@ export class ToolCallStreamDetector {
    * dropped from a 200 response. So the held text is released as content.
    */
   finalize(): DetectorDecision {
-    if (this.flushed || this.emitted) {
+    if (this.emitted) {
       return { decision: 'flush', text: '' };
     }
-    this.flushed = true;
-    return { decision: 'flush', text: this.lastText };
+    const tail = this.lastText.slice(this.contentFlushedAt);
+    this.contentFlushedAt = this.lastText.length;
+    return { decision: 'flush', text: tail };
   }
 }
 
@@ -147,14 +210,19 @@ export class ToolCallStreamState {
   private readonly singleCall: boolean;
   private readonly preferredName: string | null;
 
-  constructor(options?: { maxBuffer?: number; singleCall?: boolean; preferredName?: string | null }) {
-    this.detector = new ToolCallStreamDetector(options);
+  constructor(options?: { maxBuffer?: number; singleCall?: boolean; preferredName?: string | null; isContinuationTurn?: boolean }) {
+    const baseBuffer = options?.isContinuationTurn ? 256 : undefined;
+    this.detector = new ToolCallStreamDetector({ maxBuffer: options?.maxBuffer ?? baseBuffer });
     this.singleCall = options?.singleCall === true;
     this.preferredName = options?.preferredName ?? null;
   }
 
   feed(accumulated: string): StreamEmit[] {
     this.lastAccumulated = accumulated;
+    this.detector.markReleased(this.lastEmittedLen);
+    // Tool calls already resolved for this turn (by the text scan or by a
+    // mapped upstream frame): later snapshots cannot un-resolve them.
+    if (this.emittedToolCalls) return [];
     const decision = this.detector.feed(accumulated);
 
     if (decision.decision === 'buffer') {
@@ -167,6 +235,19 @@ export class ToolCallStreamState {
 
     // emit_tool_calls
     return this.toolCallEmits(decision.toolCalls ?? []);
+  }
+
+  /**
+   * Adopt calls mapped from an upstream frame (recipient / function block /
+   * native array) instead of from the reply text. `atLen` is the length of the
+   * text already handled, so the carrier the frame rendered is never replayed
+   * as content afterwards.
+   */
+  adopt(parsed: ParsedToolCall[], atLen: number): StreamEmit[] {
+    this.lastEmittedLen = Math.max(this.lastEmittedLen, atLen);
+    this.detector.markReleased(this.lastEmittedLen);
+    this.detector.markEmitted();
+    return this.toolCallEmits(parsed);
   }
 
   /** Turn parsed calls into indexed tool_calls deltas (single-call aware). */
@@ -243,6 +324,7 @@ export class ToolCallStreamState {
     if (accumulated.length > this.lastEmittedLen) {
       const delta = accumulated.slice(this.lastEmittedLen);
       this.lastEmittedLen = accumulated.length;
+      this.detector.markReleased(this.lastEmittedLen);
       return [{ delta: { content: delta } }];
     }
     return [];

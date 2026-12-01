@@ -302,6 +302,11 @@ describe('isToolCallResponseText', () => {
     expect(isToolCallResponseText('{"tool_calls":[]}')).toBe(false);
     expect(isToolCallResponseText('')).toBe(false);
   });
+
+  it('accepts the simple dictation envelope the parser also maps', () => {
+    expect(isToolCallResponseText('{"tool":"get_weather","parameters":{"city":"Oslo"}}')).toBe(true);
+    expect(isToolCallResponseText('{"result": {"tool": 1}}')).toBe(false);
+  });
 });
 
 describe('buildToolCallsChatMessage', () => {

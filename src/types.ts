@@ -236,7 +236,13 @@ export interface DevicePoolState {
 export interface Env {
   CHATGPT_KV: KVNamespace;
   API_KEYS?: string; // Comma separated allowed api keys (empty = public)
-  DEVICE_POOL_SIZE?: string; // Default "3"
+  DEVICE_POOL_SIZE?: string; // Default "50"
   /** Max requests a single device serves before automatic eviction & replacement. Default "10". */
   DEVICE_MAX_USES?: string;
+  /**
+   * Non-streaming commit deadline (ms): how long the gateway may hold the HTTP
+   * response open hoping to deliver the true status code before falling back to
+   * an early 200 with a whitespace-heartbeat body. Default "25000".
+   */
+  PRE_COMMIT_DEADLINE_MS?: string;
 }

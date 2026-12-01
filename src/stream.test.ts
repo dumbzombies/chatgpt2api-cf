@@ -1469,12 +1469,22 @@ describe('UpstreamTurnSignals & silent downgrade detection', () => {
     );
 
     expect(written[written.length - 1]).toBe('[DONE]');
-    expect(capturedSignals).toEqual({
+    expect(capturedSignals).toMatchObject({
       usedWebSearch: true,
       upstreamModel: 'gpt-6-mini',
       sourcesCount: 1,
       modelLimitReached: true,
       modelDegraded: true,
+      // Fix D additions: tool-choice honouring, the reconstruction record and
+      // the upstream attempt count travel with every turn's signals.
+      toolChoice: null,
+      toolChoiceHonoured: true,
+    });
+    expect(capturedSignals.recon).toEqual({
+      sawRecipient: false,
+      sawFunctionBlock: false,
+      mappedToToolCalls: false,
+      decisionReason: 'flush:prose',
     });
   });
 
@@ -1553,6 +1563,8 @@ describe('UpstreamTurnSignals & silent downgrade detection', () => {
       sourcesCount: 0,
       modelLimitReached: false,
       modelDegraded: false,
+      toolChoice: null,
+      toolChoiceHonoured: true,
     };
     const out = await aggregateNonStreamWithSignals(
       resp,

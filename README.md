@@ -164,7 +164,9 @@ Environment variables can be set in `wrangler.jsonc` or as Cloudflare Worker Sec
 |---|---|---|
 | `API_KEYS` | `""` | Comma-separated list of allowed API keys. If empty, the proxy is public. |
 | ~~`MODELS`~~ | — | **Removed.** Models are no longer configurable or mappable: `GET /v1/models` fetches the live anonymous catalog (KV-cached 1h, fallback `auto`) and every requested slug is passed through verbatim. |
-| `DEVICE_POOL_SIZE` | `"3"` | Bounded pool capacity of device identities maintained in KV. |
+| `DEVICE_POOL_SIZE` | `"50"` | Bounded pool capacity of device identities maintained in KV. Each device serves at most `DEVICE_MAX_USES` requests, so the default 50 device pool carries roughly 500 uses of headroom. |
+| `DEVICE_MAX_USES` | `"10"` | Requests a single device identity serves before it is evicted and replaced with a fresh UUID. |
+| `PRE_COMMIT_DEADLINE_MS` | `"25000"` | How long a non-streaming request may hold the HTTP response open (so a failure can still carry its true status code) before the gateway commits an early `200` with a whitespace-heartbeat body. Raise it for slow clients that can wait longer; the status code of anything that fails before it is preserved. |
 
 ---
 
@@ -223,14 +225,17 @@ curl -X POST https://<your-worker>.workers.dev/v1/chat/completions \
 
 Notes on latency: a non-streaming response body is only produced once the upstream generation
 finishes, so a slow generation can take 20s+ before the first byte arrives. Requests that exceed
-~8s switch to a chunked whitespace-heartbeat body so client read-idle timers do not fire — leading
-whitespace is legal before a JSON value, and the body is still `JSON.parse`-able. Recommendation:
-use `stream: true` for interactive clients, or set a read timeout of at least 120s.
+`PRE_COMMIT_DEADLINE_MS` (default 25s) switch to a chunked whitespace-heartbeat body so client
+read-idle timers do not fire — leading whitespace is legal before a JSON value, and the body is
+still `JSON.parse`-able. Recommendation: use `stream: true` for interactive clients, or set a read
+timeout of at least 120s.
 
 Trade-off of the early commit: once the 200 is sent the status can no longer change, so an upstream
-failure that surfaces **after** the ~8s deadline is delivered as HTTP 200 carrying the
-OpenAI-shaped `{"error": {...}}` body (errors before the deadline keep their real status, e.g.
-429/401). Clients that branch on status codes should therefore also inspect the body for `error`.
+failure that surfaces **after** the deadline is delivered as HTTP 200 carrying the
+OpenAI-shaped `{"error": {...}}` body. Everything that fails before it keeps its real status, e.g.
+429/401. The deadline never fires while a refusal retry is still in flight, so a request that is
+still being retried is never stranded behind an already-sent status. Clients that branch on status
+codes should therefore also inspect the body for `error`.
 
 Notes on stream completion: once the upstream reports the turn has ended, the gateway waits at most
 250ms of upstream silence for any final trailing frames and then closes the stream instead of
@@ -457,7 +462,7 @@ dropped at flush.
 
 ## 🧪 Testing
 
-The test suite contains **468 tests** covering citations, translations, client protocol, device pooling, SSE streaming, and Hono routing:
+The test suite contains **649 tests** covering citations, translations, client protocol, device pooling, SSE streaming, and Hono routing:
 
 ```bash
 # Run Vitest test suite

@@ -9,11 +9,13 @@
  */
 
 import {
-  buildToolProtocolSystemMessage,
   buildUpstreamMessages,
+  mustAnswerFromToolResult,
+  selectPromptForTurn,
   selectSingleToolCall,
   stripGenuiMarkers,
   toOpenAIToolCalls,
+  toolChoiceName,
   tryParseToolCall,
   tryParseTruncatedToolCall,
 } from './toolcall';
@@ -174,15 +176,23 @@ export function shouldInjectSearchPrompt(
 function toolProtocolFrame(
   tools: ToolDefinition[],
   toolChoice?: WireToolCallRequest['tool_choice'],
-  parallelToolCalls?: boolean
+  parallelToolCalls?: boolean,
+  reassertMandatory?: boolean,
+  req?: WireToolCallRequest
 ): UpstreamMessage {
+  const isContinuation = req ? mustAnswerFromToolResult(req) : false;
   return {
     author: { role: 'system' },
     content: {
       content_type: 'text',
       parts: [
-        buildToolProtocolSystemMessage(tools, toolChoice, {
+        selectPromptForTurn(isContinuation, tools, toolChoice, {
           singleCall: parallelToolCalls === false,
+          // Fix A4: the second upstream attempt re-asserts the mandate in the
+          // protocol frame — the upstream exposes no native tool-choice knob.
+          // No reassert in continuation turns (model already called a tool).
+          reassert: reassertMandatory === true && !isContinuation,
+          reassertToolName: toolChoiceName(toolChoice),
         }),
       ],
     },
@@ -227,6 +237,8 @@ export function buildAnonRequestBodyWithTools(
     messageContent?: Record<string, any>;
     attachmentMimeTypes?: string[];
     injectSearchPrompt?: boolean;
+    /** Fix A4: retry attempt re-asserts the mandatory tool call. */
+    reassertMandatory?: boolean;
   }
 ): Record<string, any> {
   const tools = normalizeToolDefinitions(req);
@@ -259,7 +271,10 @@ export function buildAnonRequestBodyWithTools(
       ? opts.injectSearchPrompt
       : shouldInjectSearchPrompt(req, false, dto.forceUseSearch === true);
   if (hasToolProtocol) {
-    messages = [toolProtocolFrame(tools, req.tool_choice, req.parallel_tool_calls), ...messages];
+    messages = [
+      toolProtocolFrame(tools, req.tool_choice, req.parallel_tool_calls, opts.reassertMandatory, req),
+      ...messages,
+    ];
   } else if (useSearchPrompt) {
     messages = [searchPolicyFrame(), ...messages];
   }
